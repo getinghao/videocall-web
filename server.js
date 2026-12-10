@@ -88,8 +88,11 @@ function safeEq(a, b) {
 }
 // 房主机制（2026-12-09）：每房间第一个进房者=房主；房主离开且房内还有其他人 → 通知客人 + 2 分钟解散定时器；
 // 房主按 昵称+指纹 认出重进则取消；超时 → 通知所有客人"房主已离开"并解散房间。
-const roomMeta = new Map(); // rk -> {hostId, hostKey, goneAt, timer}
+const roomMeta = new Map(); // rk -> {hostId, hostKey, goneAt, timer, bornAt}
 const HOST_DISSOLVE_MS = 120000;
+// 房间实例最长存活 1 小时（12-10 业主定，防攻击）：脚本客户端可无限重连/心跳把房间永久占住，
+// 到点强制解散（成员收到 room-dissolve reason=maxage 回大厅；想继续=重新建房，计时重新开始）。env VC_ROOM_MAX_MS 可调。
+const ROOM_MAX_MS = parseInt(process.env.VC_ROOM_MAX_MS || '3600000', 10);
 
 // 密码校验由调用方负责（ws 走 auth 消息，poll 在 join 处校验）
 function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
@@ -140,7 +143,7 @@ function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
   {
     const myKey = member.fp || ('id:' + clientId); // 房主只认设备指纹（换昵称重进仍是房主）；无指纹的旧客户端退回 clientId（不会误配他人）
     let meta = roomMeta.get(room);
-    if (!meta) { meta = { hostId: clientId, hostKey: myKey, goneAt: 0, timer: null }; roomMeta.set(room, meta); member.isHost = true; }
+    if (!meta) { meta = { hostId: clientId, hostKey: myKey, goneAt: 0, timer: null, bornAt: Date.now() }; roomMeta.set(room, meta); member.isHost = true; }
     else if (meta.goneAt && myKey === meta.hostKey) { // 房主回来了
       meta.hostId = clientId; meta.goneAt = 0; if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
       member.isHost = true;
@@ -253,6 +256,23 @@ setInterval(async () => {
         try { m.ws.terminate(); } catch {}
       }
     }
+  }
+}, 30000).unref();
+
+// 房间最大存活扫描（12-10 防攻击）：每 30s 检查，实例年龄超 ROOM_MAX_MS → 强制解散（本机成员 + 跨机桥通知）
+setInterval(() => {
+  const now = Date.now();
+  for (const [room, peers] of rooms) {
+    const meta = roomMeta.get(room);
+    if (!meta) continue;
+    if (!meta.bornAt) { meta.bornAt = now; continue; } // 部署前建的老房间：从本次启动重新起算（宽限一个完整周期）
+    if (now - meta.bornAt <= ROOM_MAX_MS) continue;
+    console.log(`[dissolve] ${room} 房间实例满 ${Math.round(ROOM_MAX_MS / 60000)} 分钟，强制解散（防挂机占用）`);
+    for (const mm of [...peers.values()]) if (isReal(mm)) { try { memberSend(mm, { type: 'room-dissolve', reason: 'maxage' }); } catch {} }
+    bridgeSend({ t: 'host-event', room, event: 'room-dissolve', reason: 'maxage' });
+    peers.clear(); rooms.delete(room);
+    if (meta.timer) clearTimeout(meta.timer);
+    roomMeta.delete(room);
   }
 }, 30000).unref();
 
@@ -370,7 +390,7 @@ function onBridgeMsg(raw) {
     dropRemote(m.room, m.id);
   } else if (m.t === 'host-event') { // 房主离开/返回/解散跨机转发：通知对端服务器的本地真实成员（房主在另一台时本机朋友也要收到）
     const ps = rooms.get(m.room);
-    if (ps) for (const mm of ps.values()) if (isReal(mm)) memberSend(mm, { type: m.event, ms: m.ms });
+    if (ps) for (const mm of ps.values()) if (isReal(mm)) memberSend(mm, { type: m.event, ms: m.ms, reason: m.reason });
   } else if (m.t === 'deliver') {
     const dst = (rooms.get(m.room) || new Map()).get(m.to || (m.msg && m.msg.to));
     if (m.msg && m.msg.type === 'sub' && !m.msg.partial) histAdd(m.room, m.msg); // 云端历史：跨机定句在接收侧也记一条（同 mid 去重）
