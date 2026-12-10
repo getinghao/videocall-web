@@ -52,6 +52,10 @@ button{cursor:pointer;border:none;border-radius:10px;font-size:14px;font-family:
 body.incall header{display:none}
 #stage{position:absolute;inset:0;display:none}
 #grid{position:absolute;inset:0;display:grid;gap:2px;padding:0;overflow:auto;background:#000;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));grid-auto-rows:minmax(240px,1fr)}
+  /* 单人等待浮层（12-10 业主定：进房/对方挂断后显示"预览+等待朋友进入"）：盖在自预览上，不挡按钮 */
+  #waitHint{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);background:rgba(0,0,0,.62);color:#fff;padding:12px 22px;border-radius:22px;font-size:15px;display:none;pointer-events:none;z-index:5;backdrop-filter:blur(4px);text-align:center;max-width:86%}
+  #waitHint .spin{display:inline-block;animation:capSpin 1.6s linear infinite;margin-right:8px}
+  @keyframes capSpin{to{transform:rotate(360deg)}}
 .cell{position:relative;background:#000;overflow:hidden;min-height:0;display:flex;align-items:center;justify-content:center}
 .cell video{width:100%;height:100%;object-fit:cover;background:#000}
 .cell .tag{position:absolute;left:10px;bottom:calc(116px + env(safe-area-inset-bottom));background:#000a;border-radius:6px;padding:2px 8px;font-size:12px;display:flex;align-items:center;gap:6px;backdrop-filter:blur(4px)}
@@ -184,6 +188,7 @@ body.incall header{display:none}
       <div id="callStatus"><span class="dot" id="callDot"></span><span class="st"></span></div>
     </div>
     <div id="grid"></div>
+    <div id="waitHint"><span class="spin">⏳</span><span data-i18n="waitPeer">等待朋友进入视频通话…</span></div>
     <div id="talk"></div>
     <div id="controls">
       <button class="ctrl" id="micBtn" data-i18n-title="micTitle" title="麦克风" onclick="toggleMic()"><span class="ic">🎤</span><span class="lb" data-i18n="lbMic">麦克风</span></button>
@@ -217,7 +222,7 @@ const I18N = {
     qualityLabel: '画质', qSmooth: '流畅（省流量）', qStd: '标准 720P', qHd: '高清 1080P',
     join: '加入通话', joining: '连接中…', hint: '首次加入需允许浏览器使用摄像头和麦克风',
     noRoom: '请输入房间号', noMedia: '无法访问摄像头/麦克风，将以仅接收模式加入',
-    waiting: '等待对方视频…', camOff: '摄像头已关闭', me: '我', meSuffix: '（我）',
+    waiting: '等待对方视频…', waitPeer: '等待朋友进入视频通话…', camOff: '摄像头已关闭', me: '我', meSuffix: '（我）',
     online: n => n + ' 人在线',
     noMic: '当前没有麦克风',
     copied: '邀请链接已复制', copyPrompt: '复制此链接发给对方：',
@@ -244,7 +249,7 @@ const I18N = {
     qualityLabel: 'Kualitas', qSmooth: 'Lancar (hemat kuota)', qStd: 'Standar 720P', qHd: 'HD 1080P',
     join: 'Gabung Panggilan', joining: 'Menghubungkan…', hint: 'Izinkan browser mengakses kamera dan mikrofon saat pertama kali bergabung',
     noRoom: 'Masukkan nomor ruang', noMedia: 'Tidak dapat mengakses kamera/mikrofon, bergabung dalam mode terima saja',
-    waiting: 'Menunggu video lawan…', camOff: 'Kamera nonaktif', me: 'Saya', meSuffix: ' (saya)',
+    waiting: 'Menunggu video lawan…', waitPeer: 'Menunggu teman bergabung ke panggilan…', camOff: 'Kamera nonaktif', me: 'Saya', meSuffix: ' (saya)',
     online: n => n + ' peserta online',
     noMic: 'Tidak ada mikrofon',
     copied: 'Tautan undangan disalin', copyPrompt: 'Salin tautan ini dan kirim ke lawan bicara:',
@@ -271,7 +276,7 @@ const I18N = {
     qualityLabel: 'Quality', qSmooth: 'Smooth (saves data)', qStd: 'Standard 720P', qHd: 'HD 1080P',
     join: 'Join Call', joining: 'Connecting…', hint: 'Allow camera and microphone access when joining for the first time',
     noRoom: 'Please enter a room number', noMedia: 'Camera/microphone unavailable, joining in receive-only mode',
-    waiting: 'Waiting for video…', camOff: 'Camera off', me: 'Me', meSuffix: ' (me)',
+    waiting: 'Waiting for video…', waitPeer: 'Waiting for your friend to join the call…', camOff: 'Camera off', me: 'Me', meSuffix: ' (me)',
     online: n => n + ' online',
     noMic: 'No microphone found',
     copied: 'Invite link copied', copyPrompt: 'Copy this link and send it to the other person:',
@@ -298,7 +303,7 @@ const I18N = {
     qualityLabel: 'Chất lượng', qSmooth: 'Mượt (tiết kiệm data)', qStd: 'Tiêu chuẩn 720P', qHd: 'HD 1080P',
     join: 'Tham gia gọi', joining: 'Đang kết nối…', hint: 'Cho phép trình duyệt truy cập camera và micro khi tham gia lần đầu',
     noRoom: 'Vui lòng nhập số phòng', noMedia: 'Không truy cập được camera/micro, tham gia ở chế độ chỉ nhận',
-    waiting: 'Đang chờ video…', camOff: 'Đã tắt camera', me: 'Tôi', meSuffix: ' (tôi)',
+    waiting: 'Đang chờ video…', waitPeer: 'Đang chờ bạn tham gia cuộc gọi…', camOff: 'Đã tắt camera', me: 'Tôi', meSuffix: ' (tôi)',
     online: n => n + ' người trực tuyến',
     noMic: 'Không có micro',
     copied: 'Đã sao chép link mời', copyPrompt: 'Sao chép link này và gửi cho người kia:',
@@ -1303,6 +1308,9 @@ grid.addEventListener('click', (e) => {
 });
 function updateCount() {
   grid.classList.toggle('solo', peers.size === 0);
+  // 单人等待浮层（12-10 业主定）：通话中且房里没别人就显示"等待朋友进入视频通话…"（刚进房、对方挂断后通用）
+  const wh = $('#waitHint');
+  if (wh) wh.style.display = document.body.classList.contains('incall') && peers.size === 0 ? 'block' : 'none';
   applyMainView();
   const names = [...peers.values()].map(p => p.name);
   $('#callName').textContent = names.length === 0 ? t('inCall') : names.length === 1 ? names[0] : names[0] + ' +' + (names.length - 1);
