@@ -578,7 +578,13 @@ const IAT_ENGINES = {
   // 国际站短语音识别（2026-12-07 试接印尼语：新加坡区 iat-api-sg，扁平老协议，参数用 vad_eos）
   // 国际站短语音识别（2026-12-07 印尼语启用：新加坡区 iat-api-sg，扁平老协议，vad_eos 端点检测；
   // 实测 id_id+mandarin+domain:iat 识别质量优于国内 niche——"Aku sayang kamu" 一字不差，握手 47~53ms 不跨境）
-  id_intl2: { host: 'iat-api-sg.xf-yun.com', path: '/v2/iat', payloadKey: 'data', intl: true, iat: { language: 'id_id', accent: 'mandarin', domain: 'iat', vad_eos: 2000, ptt: 1 } }
+  id_intl2: { host: 'iat-api-sg.xf-yun.com', path: '/v2/iat', payloadKey: 'data', intl: true, iat: { language: 'id_id', accent: 'mandarin', domain: 'iat', vad_eos: 2000, ptt: 1 } },
+  // 越南语短语音（2026-12-10 切换：与印尼语同产品同按次包，探针实测 vi_VN+mandarin+iat 已授权出带声调越南文；
+  // 原 vi_intl(IST) 的 5 小时包只作回退。LLM 引擎 vi_cbm 不认 language_name(10163)，未采用）
+  vi_intl2: { host: 'iat-api-sg.xf-yun.com', path: '/v2/iat', payloadKey: 'data', intl: true, iat: { language: 'vi_VN', accent: 'mandarin', domain: 'iat', vad_eos: 2000, ptt: 1 } },
+  // 英语短语音（2026-12-10 切换：探针实测 en_us+mandarin+iat 已授权，test-en.wav 整句全对、握手 53ms；
+  // 与 id/vi 共用按次包。回退=国内 V2.0（中英混说模型，英语本就认得），不是报错——与 vi 不同）
+  en_intl2: { host: 'iat-api-sg.xf-yun.com', path: '/v2/iat', payloadKey: 'data', intl: true, iat: { language: 'en_us', accent: 'mandarin', domain: 'iat', vad_eos: 2000, ptt: 1 } }
 };
 function iatSession(engine, onSentence, onErr, onPartial, onDone) {
   let cfg = IAT_ENGINES[engine] || IAT_ENGINES.id_slm;
@@ -593,9 +599,17 @@ function iatSession(engine, onSentence, onErr, onPartial, onDone) {
       : (XF_INTL.appId && !intlDead) ? IAT_ENGINES.id_intl2 : IAT_ENGINES.id;
   }
   // 越南语只有国际站有模型：未配 XF_INTL（如上海机）直接报错，字幕自动失效而非乱识别
+  // 默认短语音 vi_intl2（12-10 切换，与印尼语共用按次包）；异常回退 IST vi_intl；env ASR_VI_ENGINE=ist 强制回 IST
   if (engine === 'vi') {
     if (!XF_INTL.appId) { const e = { push() {}, finish() {}, close() {} }; queueMicrotask(() => { onErr('IST 未配置（vi 需国际站，走新加坡机）'); if (onDone) onDone(); }); return e; }
-    cfg = IAT_ENGINES.vi_intl;
+    const fv = process.env.ASR_VI_ENGINE;
+    cfg = fv === 'ist' ? IAT_ENGINES.vi_intl : (!intlDead ? IAT_ENGINES.vi_intl2 : IAT_ENGINES.vi_intl);
+  }
+  // 英语（2026-12-10 切换）：默认国际站短语音 en_intl2（SG 不跨境，共用按次包）；
+  // 未配 XF_INTL（上海机）或 intlDead → 回退国内 V2.0（中英混说，英语照旧识别，不断字幕）；env ASR_EN_ENGINE=zh 强制回退
+  if (engine === 'en') {
+    const fe = process.env.ASR_EN_ENGINE;
+    cfg = fe === 'zh' ? IAT_ENGINES.zh : (!XF_INTL.appId || intlDead ? IAT_ENGINES.zh : IAT_ENGINES.en_intl2);
   }
   const host = cfg.host, path = cfg.path;
   const appId = cfg.intl ? XF_INTL.appId : XF.appId;
@@ -654,11 +668,11 @@ function iatSession(engine, onSentence, onErr, onPartial, onDone) {
     let got = false;
     if (legacy) {
       // 老 v2/iat：错误在顶层 code，结果在 data.result（已是对象），结束在 data.status===2
-      if (j.code !== 0) { if (cfg.intl && [11201, 10313, 10105, 10223].includes(j.code)) { intlDead = true; console.log('[ist] 国际站异常 ' + j.code + '（10223=语言后端未开通/未生效），后续 id 会话回退国内 niche'); } flushForce(); onErr('IAT ' + j.code + ': ' + (j.message || '')); close(); return; }
+      if (j.code !== 0) { if (cfg.intl && [11201, 10313, 10105, 10223, 11200].includes(j.code)) { intlDead = true; console.log('[ist] 国际站异常 ' + j.code + '（10223=后端未开通/11200=语言未授权），后续 id 回退 niche、vi 回退 IST'); } flushForce(); onErr('IAT ' + j.code + ': ' + (j.message || '')); close(); return; }
       if (j.data && j.data.result) { handleRes(j.data.result); got = true; }
       if (j.data && j.data.status === 2) { flushSentence(); close(); if (onDone) onDone(); return; }
     } else {
-      if (j.header && j.header.code !== 0) { if (cfg.intl && [11201, 10313, 10105, 10223].includes(j.header.code)) { intlDead = true; console.log('[ist] 国际站异常 ' + j.header.code + '（10223=语言后端未开通/未生效），后续 id 会话回退国内 niche'); } flushForce(); onErr('IAT ' + j.header.code + ': ' + (j.header.message || '')); close(); return; }
+      if (j.header && j.header.code !== 0) { if (cfg.intl && [11201, 10313, 10105, 10223, 11200].includes(j.header.code)) { intlDead = true; console.log('[ist] 国际站异常 ' + j.header.code + '（10223=后端未开通/11200=语言未授权），后续 id 回退 niche、vi 回退 IST'); } flushForce(); onErr('IAT ' + j.header.code + ': ' + (j.header.message || '')); close(); return; }
       const t = j.payload && j.payload.result && j.payload.result.text;
       if (t) { try { handleRes(JSON.parse(Buffer.from(t, 'base64').toString('utf8'))); got = true; } catch {} }
       // 服务端已出最终帧（status=2）：会话即终结，讯飞随后会关连接。主动关闭并通知重建
@@ -891,8 +905,8 @@ function handleAsr(room, member, msg) {
     };
     // 分流：zh/en 成员→语音听写大模型（中英）V2.0（中英混说都能识别）；id 成员→印尼语听写流式版
     const zhFactory = process.env.ASR_ZH_ENGINE === 'rtasr' ? rtasrSession : iatSession;
-    // id/vi → iatSession 内部引擎表分流（vi 只有国际站 IST）；zh/en → 中英 V2.0
-    const engine = member.lang === 'id' ? 'id' : member.lang === 'vi' ? 'vi' : 'zh';
+    // id/vi/en → iatSession 内部引擎表分流（id/vi 国际站短语音，en 国际站短语音·回退 V2.0）；zh → 中英 V2.0
+    const engine = member.lang === 'id' ? 'id' : member.lang === 'vi' ? 'vi' : member.lang === 'en' ? 'en' : 'zh';
     const factory = engine === 'zh' ? zhFactory : iatSession;
     const sess = factory(engine,
       (text, detected) => {
