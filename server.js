@@ -1,0 +1,1161 @@
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const https = require('https');
+const WebSocket = require('ws');
+const { WebSocketServer } = WebSocket;
+
+const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+const PASSWORD = process.env.VC_PASSWORD || ''; // 空 = 不启用密码（本地开发）
+// 单房间密码覆盖（房间号按 trim+大写 规则匹配）：可为特定房间设置独立密码；未列出的房间用全局 VC_PASSWORD
+// 例：VC_ROOM_PASS='{"ROOM-A":"pass-a","ROOM-B":"pass-b"}'
+const ROOM_PASS = (() => { try { return JSON.parse(process.env.VC_ROOM_PASS || '{}'); } catch { return {}; } })();
+const MAX_ONLINE = parseInt(process.env.VC_MAX_ONLINE || '6', 10); // 自用服务全线上限（两台各自统计本地+桥接代理）
+function checkPass(roomName, pass) {
+  const room = String(roomName || '').trim().toUpperCase().slice(0, 12);
+  const expect = Object.prototype.hasOwnProperty.call(ROOM_PASS, room) ? ROOM_PASS[room] : PASSWORD;
+  return !expect || String(pass || '') === expect;
+}
+const ROOT = path.join(__dirname, 'public');
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.wasm': 'application/wasm' // NERTC SDK 的 wasm 必须此类型，否则 instantiateStreaming 失败
+};
+
+// ---------- 统一房间 ----------
+// rooms: Map<roomName, Map<clientId, {name, kind:'ws'|'poll', ws?, queue?, ts?}>>
+const rooms = new Map();
+
+function memberSend(m, msg) {
+  if (m.kind === 'ws') {
+    if (m.ws.readyState === 1) m.ws.send(JSON.stringify(msg));
+  } else if (m.kind === 'remote') {
+    bridgeSend({ t: 'deliver', room: m.room, to: m.id, msg }); // 联邦：显式带目标 id（sub/peer-* 等广播消息本身无 to 字段）
+  } else {
+    m.queue.push(msg);
+    m.ts = Date.now();
+  }
+}
+
+// 房间命名空间：主站(印尼)与英文站同名房间互不相通；site 缺省 'id'（兼容未升级的旧客户端）
+// 超长直接拒绝而非截断（2026-12-07 安全加固：截断会让前 12 字符相同的不同房间共享同一 NERTC 媒体频道）
+function roomKey(site, roomName) {
+  const raw = String(roomName || '').trim().toUpperCase();
+  if (raw.length > 12) return '';
+  if (!raw) return '';
+  return (site === 'en' ? 'en:' : 'id:') + raw;
+}
+
+// 邀请短时令牌（2026-12-09 业主：分享链接免密进房，1 小时失效）：【无状态自校验】——
+// token = base64url(房间键 . 过期毫秒 . HMAC(BRIDGE_SECRET))，两台服务器用同一个 BRIDGE_SECRET 签名，
+// 谁铸的令牌对方都能验（分享链接固定走新加坡机、房主可能在上海机，必须跨机可验，故不能用单机内存 Map）。
+// 令牌只证明"授权进这个房间"，不含也不暴露密码。1 小时内可重复用。
+const INVITE_SECRET = process.env.BRIDGE_SECRET || 'invite-dev-secret';
+function mintInvite(rk) {
+  const exp = Date.now() + 3600000;
+  const payload = rk + '.' + exp;
+  const sig = crypto.createHmac('sha256', INVITE_SECRET).update(payload).digest('hex').slice(0, 32);
+  return Buffer.from(payload + '.' + sig).toString('base64url');
+}
+function checkInvite(token, rk) {
+  try {
+    const parts = Buffer.from(String(token), 'base64url').toString('utf8').split('.');
+    if (parts.length !== 3) return false;
+    const [prk, pexp, psig] = parts;
+    const exp = parseInt(pexp, 10);
+    if (!exp || Date.now() > exp || prk !== rk) return false;
+    const sig = crypto.createHmac('sha256', INVITE_SECRET).update(prk + '.' + pexp).digest('hex').slice(0, 32);
+    return sig === psig;
+  } catch { return false; }
+}
+// 房主机制（2026-12-09）：每房间第一个进房者=房主；房主离开且房内还有其他人 → 通知客人 + 2 分钟解散定时器；
+// 房主按 昵称+指纹 认出重进则取消；超时 → 通知所有客人"房主已离开"并解散房间。
+const roomMeta = new Map(); // rk -> {hostId, hostKey, goneAt, timer}
+const HOST_DISSOLVE_MS = 120000;
+
+// 密码校验由调用方负责（ws 走 auth 消息，poll 在 join 处校验）
+function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
+  const room = roomKey(site, roomName);
+  if (!room) return { error: 'noroom' };
+  // 自用容量闸（2026-12-07 业主定）：全服务同时在线（含对端桥接代理）≥ VC_MAX_ONLINE(默认6) 拒绝新进房；
+  // 同昵称+同指纹的重连豁免（稍后 dedupe 会踢旧成员，净增为 0，不能把自己锁在门外）
+  let total = 0; for (const ps of rooms.values()) total += ps.size;
+  if (total >= MAX_ONLINE) {
+    let reconnect = false;
+    const nm = String(name || '').trim().slice(0, 24), fp2 = String(fp || '').slice(0, 40);
+    if (nm && nm !== '访客' && fp2) { outer: for (const ps of rooms.values()) for (const om of ps.values()) { if (om.name === nm && om.fp === fp2) { reconnect = true; break outer; } } }
+    if (!reconnect) { console.log(`[full] 拒绝进房 ${room} "${name}"（在线 ${total}）`); return { error: 'full' }; }
+  }
+  let peers = rooms.get(room);
+  if (!peers) { peers = new Map(); rooms.set(room, peers); }
+  const clientId = (kind === 'poll' ? 'p' : '') + Math.random().toString(36).slice(2, 10);
+  const ml = ['id', 'en', 'vi'].includes(lang) ? lang : 'zh';
+  // 译文目标语言：客户端按站点显式声明（主站 zh→id/id→zh；英文站 zh→en/en→zh）；缺省按主站规则兼容旧客户端
+  const md = ['id', 'en', 'zh'].includes(dst) ? dst : (ml === 'id' || ml === 'en' ? 'zh' : 'id');
+  const member = { id: clientId, lang: ml, dst: md, site: site === 'en' ? 'en' : 'id', rtcPref: rtcPref === 'volc' ? 'volc' : '', name: String(name || '').trim().slice(0, 24) || '访客', fp: String(fp || '').slice(0, 40), kind, ts: Date.now(), dead: false, ...extra };
+  // NERTC 数字 uid：由 clientId 派生（同房间唯一），跨机成员靠它把 NERTC 流映射回画面格子
+  let nh = 0; for (const ch of clientId) nh = (nh * 31 + ch.charCodeAt(0)) >>> 0;
+  member.nuid = (nh % 2000000000) + 1;
+  // 安全加固（2026-12-07 渗透测试 H1/H3）：每成员随机会话密钥——轮询 send/fetch/leave 必须带 stk；
+  // NERTC token 必须带 ntk（并绑定成员自己的 nuid 签发）。此前轮询"知道 clientId 即可冒名/窥听/踢人"、token 接口零鉴权
+  member.stk = crypto.randomBytes(12).toString('hex');
+  member.ntk = crypto.randomBytes(8).toString('hex');
+  member.lastAct = Date.now(); // ③ app 级心跳时间戳（冻结僵尸检测基准）
+  // 同房间+同昵称+同浏览器指纹 = 同一人重连：先踢掉旧成员（断线重连的"幽灵"会叠加画面格子、多套 PC 抢媒体）。
+  // 必须校验 fp——只按昵称去重会误伤"两台设备起同名"的真实用户（2026-12-06 实锤）；无 fp 的旧客户端不参与去重
+  if (member.name !== '访客' && member.fp) {
+    for (const [oid, om] of peers) {
+      if (oid !== clientId && om.name === member.name && om.fp === member.fp) {
+        console.log(`[dedupe] ${room} "${member.name}" 踢旧成员 ${oid}(${om.kind})`);
+        if (om.iat) om.iat.close();
+        if (om.iatIdle) clearInterval(om.iatIdle);
+        peers.delete(oid);
+        for (const m of peers.values()) memberSend(m, { type: 'peer-left', id: oid });
+        bridgeSend({ t: 'member-leave', room, id: oid }); // ★ 跨机也删旧代理，否则对端留重复格子（重连换 clientId 时旧代理不清=两个同名）
+        break;
+      }
+    }
+  }
+  const others = [...peers.keys()];
+  peers.set(clientId, member);
+  // 房主机制：房间第一个成员=房主；房主离开后按 昵称+指纹 认出重进则复位并取消解散
+  {
+    const myKey = member.fp || ('id:' + clientId); // 房主只认设备指纹（换昵称重进仍是房主）；无指纹的旧客户端退回 clientId（不会误配他人）
+    let meta = roomMeta.get(room);
+    if (!meta) { meta = { hostId: clientId, hostKey: myKey, goneAt: 0, timer: null }; roomMeta.set(room, meta); member.isHost = true; }
+    else if (meta.goneAt && myKey === meta.hostKey) { // 房主回来了
+      meta.hostId = clientId; meta.goneAt = 0; if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+      member.isHost = true;
+      for (const m of peers.values()) if (m.id !== clientId && isReal(m)) memberSend(m, { type: 'host-back' });
+      bridgeSend({ t: 'host-event', room, event: 'host-back' }); // 跨机通知对端朋友"房主回来了"
+      console.log(`[host-back] ${room} "${member.name}" 房主重进，取消解散`);
+    } else { member.isHost = false; }
+  }
+  for (const id of others) { const om = peers.get(id); if (isReal(om)) memberSend(om, { type: 'peer-joined', id: clientId, name: member.name, nuid: member.nuid }); } // 远端代理由桥的 member-join 路径通知，避免重复
+  console.log(`[join:${kind}] ${room} ${clientId} "${member.name}" 当前 ${peers.size} 人`);
+  bridgeSend({ t: 'member-join', room, member: { id: clientId, name: member.name, nuid: member.nuid } }); // 联邦：通知对端
+  const nertcOn = !!(NERTC_APPKEY && NERTC_SECRET && process.env.NERTC_MEDIA !== '0');
+  // 火山：全局 env 开启（RTC_ENGINE=volc，正式切换）或本成员会话带 ?rtc=volc（临时测试入口，2026-12-07 业主要求"测试也走完整正式界面"）
+  const volcOn = !!(VOLC.appId && VOLC.appKey) && (RTC_ENGINE === 'volc' || rtcPref === 'volc');
+  return { room, clientId, member, peers: others.map((id) => ({ id, name: peers.get(id).name, nuid: peers.get(id).nuid })), nertc: nertcOn && !volcOn ? { channel: room.replace(':', '-') } : null, rtc: volcOn ? { engine: 'volc', room: room.replace(':', '-') } : null };
+}
+
+function relay(room, from, to, data) {
+  const peers = rooms.get(room);
+  if (!peers) return;
+  const src = peers.get(from);
+  const dst = peers.get(to);
+  if (src && dst) memberSend(dst, { ...data, from, name: src.name });
+}
+
+function leaveRoom(room, clientId) {
+  const peers = rooms.get(room);
+  if (!peers) return;
+  const m = peers.get(clientId);
+  if (m && m.kind === 'remote') return; // 远端代理只由桥的 member-leave 清理，防止回声
+  if (m) { if (m.iat) m.iat.close(); if (m.iatIdle) clearInterval(m.iatIdle); }
+  peers.delete(clientId);
+  for (const m of peers.values()) if (isReal(m)) memberSend(m, { type: 'peer-left', id: clientId }); // 代理由 member-leave 路径清理
+  // 房主离开处理：房间空了→清元数据；还有客人→通知 host-left + 起 2 分钟解散定时器（房主重进会在 joinRoom 取消）
+  {
+    const meta = roomMeta.get(room);
+    if (meta && meta.hostId === clientId) {
+      if (!peers.size) { if (meta.timer) clearTimeout(meta.timer); roomMeta.delete(room); }
+      else {
+        meta.hostId = null; meta.goneAt = Date.now();
+        for (const mm of peers.values()) if (isReal(mm)) memberSend(mm, { type: 'host-left', ms: HOST_DISSOLVE_MS });
+        bridgeSend({ t: 'host-event', room, event: 'host-left', ms: HOST_DISSOLVE_MS }); // 跨机通知对端朋友
+        if (meta.timer) clearTimeout(meta.timer);
+        meta.timer = setTimeout(() => {
+          console.log(`[dissolve] ${room} 房主 ${Math.round(HOST_DISSOLVE_MS / 1000)}s 未回，解散房间`);
+          for (const mm of [...peers.values()]) if (isReal(mm)) { try { memberSend(mm, { type: 'room-dissolve' }); } catch {} }
+          bridgeSend({ t: 'host-event', room, event: 'room-dissolve' }); // 跨机通知对端朋友回大厅
+          peers.clear(); rooms.delete(room); roomMeta.delete(room);
+        }, HOST_DISSOLVE_MS);
+        if (meta.timer.unref) meta.timer.unref();
+      }
+    } else if (meta && !peers.size) { if (meta.timer) clearTimeout(meta.timer); roomMeta.delete(room); }
+  }
+  if (!peers.size) rooms.delete(room);
+  bridgeSend({ t: 'member-leave', room, id: clientId }); // 联邦：通知对端
+  console.log(`[leave] ${room} ${clientId}`);
+}
+
+// 轮询成员掉线清理（长轮询每 ~20s 刷新 ts，60s 无活动视为离开）
+setInterval(() => {
+  const now = Date.now();
+  for (const [room, peers] of rooms) {
+    for (const [id, m] of peers) {
+      if (m.kind === 'poll' && now - m.ts > 60000) {
+        peers.delete(id);
+        for (const o of peers.values()) if (isReal(o)) memberSend(o, { type: 'peer-left', id });
+        bridgeSend({ t: 'member-leave', room, id });
+        console.log(`[timeout] ${room} ${id}`);
+      }
+    }
+    if (!peers.size) rooms.delete(room);
+  }
+}, 15000).unref();
+
+// ws 心跳探活：25s ping 一次，两次无 pong 判定为静默掉线（锁屏/断网/杀进程），
+// terminate 触发 close → leaveRoom → 广播 peer-left，避免其他端残留僵尸画面
+setInterval(() => {
+  for (const [room, peers] of rooms) {
+    for (const [id, m] of peers) {
+      if (m.kind !== 'ws') continue;
+      if (m.dead) {
+        console.log(`[heartbeat-lost] ${room} ${id}`);
+        try { m.ws.terminate(); } catch {}
+        continue;
+      }
+      m.dead = true;
+      try { m.ws.ping(); } catch { m.dead = false; }
+    }
+  }
+}, 25000).unref();
+
+// ③ 冻结僵尸服务端踢除（2026-12-08 业主）：WS 仍自动 pong（浏览器网络栈）但 app 级心跳 act 超时=页面被系统冻结，
+// 客户端看门狗跑不了 → 调火山 OpenAPI KickUser 强制移出房间停止在房计费。仅对 volc 成员、且配了 VOLC_AK/SK 才生效。
+setInterval(async () => {
+  if (!VOLC.ak || !VOLC.sk) return;
+  const now = Date.now();
+  for (const [room, peers] of rooms) {
+    for (const [id, m] of [...peers]) {
+      if (m.kind !== 'ws') continue;
+      if (!(RTC_ENGINE === 'volc' || m.rtcPref === 'volc')) continue; // 只处理走火山的成员
+      if (now - (m.lastAct || m.ts) <= VOLC_KICK_MS) continue;
+      const volcRoom = room.replace(':', '-');
+      console.log(`[volc-kick] ${room} ${id} act 超时 ${Math.round((now - (m.lastAct || m.ts)) / 1000)}s → KickUser ${volcRoom}/${m.nuid}`);
+      const r = await volcKickUser(volcRoom, String(m.nuid));
+      const kickOk = r && r.status === 200 && !/Error/.test(r.body || '');
+      console.log(`[volc-kick-res] ok=${kickOk} ${JSON.stringify(r).slice(0, 160)}`);
+      if (kickOk) { // 只有确认真踢出火山房才清我们这边的状态；失败则保留成员，下轮重试（避免踢失败却丢了后续重试的把手）
+        try { memberSend(m, { type: 'force-leave' }); } catch {}
+        leaveRoom(room, id);
+        try { m.ws.terminate(); } catch {}
+      }
+    }
+  }
+}, 30000).unref();
+
+// ---------- 服务器联邦桥（上海 <-> 新加坡，房间跨机互通） ----------
+// 新加坡机（BRIDGE_URL 侧）主动拨到上海机（BRIDGE_SECRET 接受侧）；链路断开时两机各自本地通话不受影响，
+// 恢复后双方互报成员自动重同步。媒体仍走双方 P2P/各自 TURN，桥只转发信令与字幕。
+const BRIDGE_SECRET = process.env.BRIDGE_SECRET || '';
+const BRIDGE_URL = process.env.BRIDGE_URL || '';
+const SERVER_ID = process.env.SERVER_ID || 'sh';
+let bridge = null;
+const isReal = (m) => m.kind === 'ws' || m.kind === 'poll';
+function bridgeSend(o) { if (bridge && bridge.readyState === 1) { try { bridge.send(JSON.stringify(o)); } catch {} } }
+function addRemote(room, info) {
+  let peers = rooms.get(room);
+  if (!peers) { peers = new Map(); rooms.set(room, peers); }
+  if (peers.has(info.id)) return false;
+  peers.set(info.id, { id: info.id, name: info.name, lang: 'zh', dst: 'zh', nuid: info.nuid || 0, kind: 'remote', room, ts: Date.now(), dead: false });
+  return true;
+}
+function dropRemote(room, id, notify = true) {
+  const peers = rooms.get(room);
+  if (!peers || !peers.has(id)) return;
+  peers.delete(id);
+  if (notify) for (const o of peers.values()) if (isReal(o)) memberSend(o, { type: 'peer-left', id });
+  if (!peers.size) rooms.delete(room);
+}
+function bridgeResync() { // 链路建立后上报本地全部真实成员（两端各自调用，addRemote 幂等；resync 标记决定发起方规则）
+  for (const [room, peers] of rooms)
+    for (const m of peers.values())
+      if (isReal(m)) bridgeSend({ t: 'member-join', room, resync: true, member: { id: m.id, name: m.name, nuid: m.nuid } });
+}
+function bridgeDown() {
+  if (bridge) { bridge = null; console.log('[bridge] down，清除远端代理成员'); }
+  for (const [room, peers] of [...rooms]) {
+    for (const [id, m] of [...peers]) if (m.kind === 'remote') dropRemote(room, id);
+    if (!peers.size) rooms.delete(room);
+  }
+}
+// ---------- 云端对话历史（2026-12-07 业主定：翻译对话存服务器，换设备/清缓存也能恢复） ----------
+// 每房间保留最近 200 条定句（下发时截 100），内存 + data/history.json 落盘（4s 防抖 + 退出刷盘），30 天无活动的房间自动清。
+// 双机各自收敛：说话节点在 sendSub 处记一条，听者节点在桥 deliver 处记一条（同 mid 去重），两边内容一致
+const hist = new Map(); let histSeq = 0; let histTimer = null;
+const HIST_FILE = path.join(__dirname, 'data', 'history.json');
+function histFlush() {
+  histTimer = null;
+  try { fs.mkdirSync(path.dirname(HIST_FILE), { recursive: true }); fs.writeFileSync(HIST_FILE, JSON.stringify(Object.fromEntries(hist))); } catch (e) { console.log('[hist] 落盘失败 ' + e.message); }
+}
+function histSaveSoon() { if (!histTimer) histTimer = setTimeout(histFlush, 4000); }
+function histAdd(room, m) {
+  if (!room || !m || !m.text) return;
+  let arr = hist.get(room); if (!arr) { arr = []; hist.set(room, arr); }
+  const last = arr[arr.length - 1];
+  if (last && last.mid === m.mid) return; // 同一定句发给多个成员/桥重投，只记一次
+  arr.push({ n: m.name || '', fp: m.sfp || '', t: m.text, o: m.orig || '', ts: Date.now(), mid: m.mid });
+  if (arr.length > 200) arr.splice(0, arr.length - 200);
+  histSaveSoon();
+}
+function histGet(room) { const a = hist.get(room); if (!a) return []; return a.slice(-100).map(({ mid, ...h }) => h); }
+function histLoad() {
+  try {
+    for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(HIST_FILE, 'utf8')))) if (Array.isArray(v) && v.length) hist.set(k, v);
+    const cut = Date.now() - 30 * 864e5; let ch = false;
+    for (const [k, v] of hist) if (v[v.length - 1].ts < cut) { hist.delete(k); ch = true; }
+    if (ch) histSaveSoon();
+    console.log(`[hist] 已载入 ${hist.size} 个房间的历史`);
+  } catch {}
+}
+histLoad();
+// SIGTERM/SIGINT 优雅退出（12-10 修：旧版只刷盘不退出，在线 WS/桥连接把事件循环吊住，
+// systemd 等满 90s 才 SIGKILL——每次重启实际不可用约 90 秒）。现在：落盘→掐掉所有连接→0.5s 内退出。
+let exiting = false;
+function gracefulExit() {
+  if (exiting) return; exiting = true;
+  if (histTimer) clearTimeout(histTimer);
+  histFlush(); // 同步落盘
+  try { for (const c of wss.clients) { try { c.terminate(); } catch {} } } catch {}
+  try { if (bridge) bridge.terminate(); } catch {}
+  try { if (server.closeAllConnections) server.closeAllConnections(); server.close(); } catch {}
+  setTimeout(() => process.exit(0), 500).unref();
+}
+process.on('SIGTERM', gracefulExit);
+process.on('SIGINT', gracefulExit);
+
+function onBridgeMsg(raw) {
+  let m; try { m = JSON.parse(raw); } catch { return; }
+  if (m.t === 'member-join') {
+    if (addRemote(m.room, m.member)) {
+      console.log(`[bridge+] ${m.room} ${m.member.id} "${m.member.name}"`);
+      // 发起方约定：普通加入 → 新来者从自己的 joined 名单里看到代理并主动发起，本地端 init:false 等待；
+      // 链路重建的 resync → 双方都是"老成员互相认识"，用 id 字典序定发起方（两侧独立计算结果一致）
+      const init = !!m.resync;
+      for (const o of rooms.get(m.room).values()) if (isReal(o)) memberSend(o, { type: 'peer-joined', id: m.member.id, name: m.member.name, nuid: m.member.nuid, init: init ? o.id < m.member.id : false });
+    }
+  } else if (m.t === 'member-leave') {
+    dropRemote(m.room, m.id);
+  } else if (m.t === 'host-event') { // 房主离开/返回/解散跨机转发：通知对端服务器的本地真实成员（房主在另一台时本机朋友也要收到）
+    const ps = rooms.get(m.room);
+    if (ps) for (const mm of ps.values()) if (isReal(mm)) memberSend(mm, { type: m.event, ms: m.ms });
+  } else if (m.t === 'deliver') {
+    const dst = (rooms.get(m.room) || new Map()).get(m.to || (m.msg && m.msg.to));
+    if (m.msg && m.msg.type === 'sub' && !m.msg.partial) histAdd(m.room, m.msg); // 云端历史：跨机定句在接收侧也记一条（同 mid 去重）
+    if (dst && isReal(dst)) memberSend(dst, m.msg); // 只投递给本地真实成员，绝不回桥（防环）
+  }
+}
+// 僵尸桥防御（踩坑 22）：TCP 半开时 ws 库不会触发 close，拨号器 40 分钟不重拨。
+// 双向 20s ping、60s 无任何回包（pong/message）判定假死 → terminate 走 close 重拨流程。
+function bridgeKeepalive(ws) {
+  let lastSeen = Date.now();
+  ws.on('pong', () => { lastSeen = Date.now(); });
+  ws.on('message', () => { lastSeen = Date.now(); });
+  const iv = setInterval(() => {
+    if (bridge !== ws) { clearInterval(iv); return; }
+    if (Date.now() - lastSeen > 60000) {
+      console.log('[bridge] keepalive 超时 60s，判定假死，断开重拨');
+      clearInterval(iv);
+      try { ws.terminate(); } catch {}
+      return;
+    }
+    try { ws.ping(); } catch {}
+  }, 20000);
+  iv.unref();
+}
+function bridgeDial() { // 拨号侧（新加坡）
+  if (!BRIDGE_URL || !BRIDGE_SECRET) return;
+  let ws;
+  try { ws = new WebSocket(BRIDGE_URL); } catch { setTimeout(bridgeDial, 5000); return; }
+  ws.on('open', () => {
+    ws.send(JSON.stringify({ t: 'hello', secret: BRIDGE_SECRET, server: SERVER_ID }));
+    bridge = ws;
+    console.log('[bridge] dialed to', BRIDGE_URL);
+    ws.on('message', onBridgeMsg);
+    bridgeKeepalive(ws);
+    bridgeResync();
+  });
+  ws.on('error', () => {});
+  ws.on('close', () => { if (bridge === ws) bridgeDown(); if (!exiting) setTimeout(bridgeDial, 5000); });
+}
+bridgeDial();
+
+// ---------- 长轮询信令（WebSocket 被代理/中继破坏时的兜底） ----------
+function readBody(req) {
+  return new Promise((resolve) => {
+    let b = '';
+    req.on('data', (c) => { b += c; if (b.length > 1e5) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve(null); } });
+  });
+}
+
+// ---------- 安全限流（2026-12-07 渗透测试 H3/M1/M4）：按 IP 滑窗计数 ----------
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xf || req.socket.remoteAddress || '?';
+}
+const rl = new Map(); // key -> {n, t}
+function rlHit(key, max, winMs) {
+  const now = Date.now();
+  let a = rl.get(key);
+  if (!a || now - a.t > winMs) { a = { n: 0, t: now }; rl.set(key, a); }
+  a.n++;
+  return a.n > max;
+}
+setInterval(() => { const now = Date.now(); for (const [k, a] of rl) if (now - a.t > 300000) rl.delete(k); }, 120000).unref();
+
+async function handlePoll(req, res) {
+  const u = new URL(req.url, 'http://x');
+  const action = u.searchParams.get('action');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  const json = (o) => { if (!res.writableEnded) res.end(JSON.stringify(o)); };
+
+  if (action === 'fetch') {
+    const room = u.searchParams.get('room');
+    const me = u.searchParams.get('me');
+    const m = rooms.get(roomKey(u.searchParams.get('site'), room))?.get(me);
+    if (!m || m.kind !== 'poll' || u.searchParams.get('stk') !== m.stk) return json({ ok: false }); // 必须是"该成员本人"（持 stk），堵住冒名窥听信令队列
+    m.ts = Date.now();
+    if (m.queue.length) return json({ ok: true, msgs: m.queue.splice(0) });
+    const t0 = Date.now();
+    const timer = setInterval(() => {
+      if (res.writableEnded) return clearInterval(timer);
+      if (m.queue.length) { clearInterval(timer); return json({ ok: true, msgs: m.queue.splice(0) }); }
+      if (Date.now() - t0 > 20000) { clearInterval(timer); return json({ ok: true, msgs: [] }); }
+    }, 400);
+    req.on('close', () => clearInterval(timer));
+    return;
+  }
+
+  const body = await readBody(req);
+  if (!body) return json({ ok: false });
+
+  if (action === 'join') {
+    const ip = clientIp(req);
+    if (rlHit('join:' + ip, 12, 60000)) return json({ ok: false, error: 'wait' }); // 进房尝试限流（含爆破）：12 次/分钟
+    let passOk = checkPass(body.room, body.password);
+    if (!passOk && body.invite) { if (checkInvite(body.invite, roomKey(body.site, body.room))) passOk = true; } // 邀请令牌免密（无状态，跨机可验）
+    if (!passOk) {
+      if (rlHit('badpass:' + ip, 6, 60000)) return json({ ok: false, error: 'wait' }); // 每分钟错 6 次口令即冷却（爆破弱口令的成本 ×∞）
+      return json({ ok: false, error: 'badpass' });
+    }
+    const r = joinRoom('poll', { queue: [] }, body.room, body.name, body.lang, body.dst, body.site, body.fp, body.rtc);
+    if (r.error) return json({ ok: false, error: r.error });
+    return json({ ok: true, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room) });
+  }
+  if (action === 'send') {
+    const rkey = roomKey(body.site, body.room);
+    const peers = rooms.get(rkey);
+    const src = peers?.get(body.from);
+    if (src && body.stk !== src.stk) return json({ ok: false }); // 必须是成员本人：堵住"知道 clientId 就冒名注入 SDP/搅乱通话"
+    const d = body.data || {};
+    if (src && d.type === 'asr') { src.ts = Date.now(); handleAsr(rkey, src, d); return json({ ok: true }); }
+    if (src && ['offer', 'answer'].includes(d.type)) console.log(`[relay:poll] ${rkey} ${d.type} ${body.from}→${body.to}`);
+    if (src) { src.ts = Date.now(); relay(rkey, body.from, body.to, d); }
+    else return json({ ok: false }); // N1（复测 2026-12-07）：成员不存在/已离场时不再假报受理，与 fetch/leave 生命周期一致
+    return json({ ok: true });
+  }
+  if (action === 'leave') {
+    const rkey = roomKey(body.site, body.room);
+    const mm = rooms.get(rkey)?.get(body.from);
+    if (mm && body.stk !== mm.stk) return json({ ok: false }); // 此前任何人拿 clientId 即可把别人踢出房间（DoS）
+    leaveRoom(rkey, body.from);
+    return json({ ok: true });
+  }
+  json({ ok: false });
+}
+
+// ---------- 实时翻译字幕（讯飞 IAT 识别 + Spark Lite 翻译；未配置密钥自动关闭） ----------
+const XF = {
+  appId: process.env.XF_APPID || '',
+  apiKey: process.env.XF_APIKEY || '',
+  apiSecret: process.env.XF_APISECRET || '',
+  sparkDomain: process.env.XF_SPARK_DOMAIN || 'general',
+  sparkPath: process.env.XF_SPARK_PATH || '/v1.1/chat',
+  dailyLimit: parseInt(process.env.XF_DAILY_LIMIT || '800', 10) // 每日识别会话上限，防刷
+};
+// 讯飞国际站 IST（2026-12-07 开通：印尼语/英语/越南语，新加坡区 ist-api-sg——SG 机的印尼语音频不再跨境回国内集群，
+// 根治晚间国内引擎 10008/定句拖沓问题；额度 5 小时/2027-03-07 前，用完自动回退国内 niche）
+const XF_INTL = {
+  appId: process.env.XF_INTL_APPID || '',
+  apiKey: process.env.XF_INTL_APIKEY || '',
+  apiSecret: process.env.XF_INTL_SECRET || ''
+};
+let intlDead = false; // 额度耗尽(11201)/鉴权异常时置位，本进程内 id 会话回退国内 niche
+// 火山引擎 RTC（2026-12-07 准备，env RTC_ENGINE=volc 才启用，默认仍 NERTC 不上线）
+// token 算法从官方临时Token逆向并逐字节 HMAC 验证通过：int16LE(len)+msg+int16LE(32)+HmacSHA256(appKey,msg)，msg 小端
+const VOLC = { appId: process.env.VOLC_APPID || '', appKey: process.env.VOLC_APPKEY || '', ak: process.env.VOLC_AK || '', sk: process.env.VOLC_SK || '', region: process.env.VOLC_REGION || 'cn-beijing' };
+const RTC_ENGINE = process.env.RTC_ENGINE || 'nertc';
+// ③ 冻结僵尸服务端踢除（2026-12-08 业主）：app 级心跳 act 超过此毫秒无更新=页面被系统冻结（JS 停但 WS 仍自动 pong），
+// 调火山 OpenAPI 强制移出房间停止在房计费。需 VOLC_AK/VOLC_SK 才启用（未配则整个机制跳过，零影响）。
+const VOLC_KICK_MS = parseInt(process.env.VOLC_KICK_MS || '150000', 10);
+// 用 BanRoomUser（火山推荐，替代已废弃的 KickUser）。关键：全球 scope 应用必须走【无区域全局端点 rtc.volcengineapi.com】
+// + Version 2023-11-01 + 参数 RoomId/UserId（不是区域端点/RoomName，那是 KickUser 的老写法，全球应用找不到房间）。
+// ForbiddenInterval=0 = 踢出但允许立即重进（冻结僵尸解冻后能重连，不会误禁）。签名 scope 区域仍用 VOLC.region。
+function volcKickUser(roomName, userName) {
+  return new Promise((resolve) => {
+    if (!VOLC.ak || !VOLC.sk) return resolve({ skipped: 'no-ak-sk' });
+    const region = VOLC.region, service = 'rtc', host = 'rtc.volcengineapi.com', action = 'BanRoomUser', version = '2023-11-01';
+    const sha = (d) => crypto.createHash('sha256').update(d).digest('hex');
+    const hmac = (k, d) => crypto.createHmac('sha256', k).update(d, 'utf8').digest();
+    const xDate = new Date().toISOString().replace(/[-:]|\.\d{3}/g, ''), sd = xDate.slice(0, 8);
+    const body = JSON.stringify({ AppId: VOLC.appId, RoomId: roomName, UserId: userName, ForbiddenInterval: 0 });
+    const qs = `Action=${action}&Version=${version}`;
+    const ch = `content-type:application/json\nhost:${host}\nx-date:${xDate}\n`, sh = 'content-type;host;x-date';
+    const cr = ['POST', '/', qs, ch, sh, sha(body)].join('\n');
+    const scope = `${sd}/${region}/${service}/request`;
+    const sts = ['HMAC-SHA256', xDate, scope, sha(cr)].join('\n');
+    let k = hmac(VOLC.sk, sd); k = hmac(k, region); k = hmac(k, service); k = hmac(k, 'request');
+    const sig = crypto.createHmac('sha256', k).update(sts).digest('hex');
+    const auth = `HMAC-SHA256 Credential=${VOLC.ak}/${scope}, SignedHeaders=${sh}, Signature=${sig}`;
+    const req = https.request({ host, method: 'POST', path: `/?${qs}`, headers: { 'Content-Type': 'application/json', 'X-Date': xDate, 'Host': host, 'Authorization': auth, 'Content-Length': Buffer.byteLength(body) }, timeout: 8000 }, (res) => {
+      let d = ''; res.on('data', (c) => d += c); res.on('end', () => resolve({ status: res.statusCode, body: d.slice(0, 200) }));
+    });
+    req.on('error', (e) => resolve({ err: e.message }));
+    req.on('timeout', () => { req.destroy(); resolve({ err: 'timeout' }); });
+    req.write(body); req.end();
+  });
+}
+function volcToken(roomId, userId, ttlSec = 86400) {
+  const now = Math.floor(Date.now() / 1000);
+  const expireAt = now + ttlSec;
+  const i16 = (v) => Buffer.from(Int16Array.of(v).buffer);
+  const i32 = (v) => Buffer.from(Int32Array.of(v).buffer);
+  const str = (s) => { const b = Buffer.from(String(s), 'utf8'); return Buffer.concat([i16(b.length), b]); };
+  const privs = Buffer.concat([i16(6)].concat([0, 1, 2, 3, 4, 5].map((k) => Buffer.concat([i16(k), i32(expireAt)]))));
+  const msg = Buffer.concat([i32(crypto.randomInt(0, 2147483647)), i32(now), i32(expireAt), str(roomId), str(userId), privs]);
+  const sig = crypto.createHmac('sha256', VOLC.appKey).update(msg).digest();
+  return '001' + VOLC.appId + Buffer.concat([i16(msg.length), msg, i16(sig.length), sig]).toString('base64');
+}
+const DS = {
+  // DeepSeek 官方 API（2026-12-04 从 a6api 中转切换，延迟减半）；模型 deepseek-flash 是推理模型，
+  // 必须带 thinking:{type:'disabled'}（实测 505ms vs 1130ms+，且不烧 reasoning token）
+  base: process.env.DS_BASE || 'https://api.deepseek.com/v1',
+  key: process.env.DS_API_KEY || '',
+  model: process.env.DS_MODEL || 'deepseek-flash'
+};
+let xfUsed = { day: '', n: 0 };
+function xfQuotaOk() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (xfUsed.day !== today) xfUsed = { day: today, n: 0 };
+  if (xfUsed.n >= XF.dailyLimit) {
+    if (xfUsed.n === XF.dailyLimit) { console.log(`[sub] 今日识别额度已用完（${XF.dailyLimit} 次），明天自动恢复`); xfUsed.n++; }
+    return false;
+  }
+  xfUsed.n++;
+  if (xfUsed.n % 50 === 0) console.log(`[sub] 今日已用识别次数: ${xfUsed.n}`);
+  return true;
+}
+const LANGS = {
+  zh: { language: 'zh_cn', domain: 'iat', accent: 'mandarin', target: '印尼语（Bahasa Indonesia）' },
+  id: { language: 'ga', domain: 'iat', accent: 'indonesian', target: '中文' }
+};
+
+function xfSign(host, path, cred) {
+  const c = cred || XF; // 国际站账号（IST）传 XF_INTL，默认国内
+  const date = new Date().toUTCString();
+  const authOrigin = `host: ${host}\ndate: ${date}\nGET ${path} HTTP/1.1`;
+  const signature = crypto.createHmac('sha256', c.apiSecret).update(authOrigin).digest('base64');
+  const authorization = Buffer.from(`api_key="${c.apiKey}", algorithm="hmac-sha256", headers="host date request-line", signature="${signature}"`).toString('base64');
+  return `wss://${host}${path}?authorization=${encodeURIComponent(authorization)}&host=${encodeURIComponent(host)}&date=${encodeURIComponent(date)}`;
+}
+
+// IAT 引擎参数表（鉴权同款 hmac-sha256，host/path/payload 字段名按产品区分）
+// zh = 语音听写大模型（中英）V2.0（huabei-1，payload.audio 带 seq）：eos 可到 600ms，dwa=wpgs 动态修正，opt=2 带标点
+// id = 印尼语听写·流式版（老 iat-api.xfyun.cn/v2/iat，payload.data 无 seq）：language=ga+accent=indonesian，账号里剩万余次额度
+// id_slm = 多语种免切大模型（ln=zh|id），env ASR_ID_ENGINE=slm 时启用（回退用）
+const IAT_ENGINES = {
+  zh: { host: 'iat.cn-huabei-1.xf-yun.com', path: '/v1', payloadKey: 'audio', iat: { domain: 'spark_asr_v2', language: 'zh_cn', accent: 'mandarin', eos: 600, dwa: 'wpgs', opt: 2 } },
+  id: { host: 'iat-niche-api.xfyun.cn', path: '/v2/iat', payloadKey: 'data', iat: { domain: 'iat', language: 'id_ID', accent: 'mandarin', eos: 2000, ptt: 1 } }, // 小语种专用 host；参数值以控制台为准（id_ID+mandarin 实测正确，ga/indonesia 会静默回退中文模型）。eos=2000：老引擎无逐词草稿，切太快句子碎、上下文少识别差（eos=800 实测丢词），准确率优先
+  id_slm: { host: 'iat.cn-huabei-1.xf-yun.com', path: '/v1', payloadKey: 'audio', iat: { domain: 'slm', language: 'mul_cn', accent: 'mandarin', ln: 'zh|id', eos: 2000 } },
+  // 讯飞国际站 IST（新加坡区，扁平老协议+dwa=Wpgs 逐词修正；无 eos 参数，靠客户端主动定句）。文档 global.xfyun.cn/doc/rtasr/rtasr/API.html
+  id_intl: { host: 'ist-api-sg.xf-yun.com', path: '/v2/ist', payloadKey: 'data', intl: true, iat: { language: 'id_id', accent: 'mandarin', domain: 'ist_hy', dwa: 'Wpgs', punc: 1, nunum: 1 } },
+  en_intl: { host: 'ist-api-sg.xf-yun.com', path: '/v2/ist', payloadKey: 'data', intl: true, iat: { language: 'en_us', accent: 'mandarin', domain: 'ist_open', dwa: 'Wpgs', punc: 1, nunum: 1 } }, // 探针/备用：英文（越南语=vi_vn+ist_open）
+  vi_intl: { host: 'ist-api-sg.xf-yun.com', path: '/v2/ist', payloadKey: 'data', intl: true, iat: { language: 'vi_vn', accent: 'mandarin', domain: 'ist_open', dwa: 'Wpgs', punc: 1, nunum: 1 } }, // 越南语（2026-12-07 /vn/en 站加越南语，走国际站新加坡区）
+  // 国际站短语音识别（2026-12-07 试接印尼语：新加坡区 iat-api-sg，扁平老协议，参数用 vad_eos）
+  // 国际站短语音识别（2026-12-07 印尼语启用：新加坡区 iat-api-sg，扁平老协议，vad_eos 端点检测；
+  // 实测 id_id+mandarin+domain:iat 识别质量优于国内 niche——"Aku sayang kamu" 一字不差，握手 47~53ms 不跨境）
+  id_intl2: { host: 'iat-api-sg.xf-yun.com', path: '/v2/iat', payloadKey: 'data', intl: true, iat: { language: 'id_id', accent: 'mandarin', domain: 'iat', vad_eos: 2000, ptt: 1 } }
+};
+function iatSession(engine, onSentence, onErr, onPartial, onDone) {
+  let cfg = IAT_ENGINES[engine] || IAT_ENGINES.id_slm;
+  // 印尼语引擎选择（2026-12-07）：默认 国际站 IST(新加坡，需 XF_INTL_* env)→ 额度死/未配置回退国内 niche；env ASR_ID_ENGINE=niche|slm 强制
+  // 印尼语引擎选择（2026-12-07 定稿）：国际站短语音识别(新加坡 iat-api-sg，已实测通) → 异常自动回退国内 niche；
+  // env ASR_ID_ENGINE=niche|slm|ist 可强制（ist=已弃用的国际站 IST 走 ist-api-sg/v2/ist，保留仅备查）
+  if (engine === 'id') {
+    const force = process.env.ASR_ID_ENGINE;
+    cfg = force === 'slm' ? IAT_ENGINES.id_slm
+      : force === 'niche' ? IAT_ENGINES.id
+      : force === 'ist' ? IAT_ENGINES.id_intl
+      : (XF_INTL.appId && !intlDead) ? IAT_ENGINES.id_intl2 : IAT_ENGINES.id;
+  }
+  // 越南语只有国际站有模型：未配 XF_INTL（如上海机）直接报错，字幕自动失效而非乱识别
+  if (engine === 'vi') {
+    if (!XF_INTL.appId) { const e = { push() {}, finish() {}, close() {} }; queueMicrotask(() => { onErr('IST 未配置（vi 需国际站，走新加坡机）'); if (onDone) onDone(); }); return e; }
+    cfg = IAT_ENGINES.vi_intl;
+  }
+  const host = cfg.host, path = cfg.path;
+  const appId = cfg.intl ? XF_INTL.appId : XF.appId;
+  const ws = new WebSocket(xfSign(host, path, cfg.intl ? XF_INTL : null));
+  let opened = false, pending = [], sent = 0, dead = false, seqNo = 0, finishing = false, lastPartial = 0;
+  const segs = new Map(); let segLs = false; let detected = '';
+  const fullText = () => [...segs.keys()].sort((a, b) => a - b).map((k) => segs.get(k)).join('').trim();
+  const legacy = cfg.payloadKey === 'data'; // 老 iat-api v2/iat：扁平 {common,business,data} 协议
+  const frame = (status, b64) => {
+    seqNo++;
+    if (legacy) {
+      return JSON.stringify({
+        common: { app_id: appId },
+        business: (status === 0 ? { ...cfg.iat } : undefined), // 老协议 business 无 result 子对象（返回恒为 JSON）
+        data: { status, format: 'audio/L16;rate=16000', encoding: 'raw', audio: b64 }
+      });
+    }
+    const f = { header: { app_id: appId, status } };
+    if (status === 0) f.parameter = { iat: { ...cfg.iat, result: { encoding: 'utf8', compress: 'raw', format: 'json' } } };
+    const a = { encoding: 'raw', sample_rate: 16000, channels: 1, bit_depth: 16, status, audio: b64 };
+    if (cfg.payloadKey === 'audio') a.seq = seqNo;
+    f.payload = { audio: a };
+    return JSON.stringify(f);
+  };
+  const rawSend = (status, b64) => { try { ws.send(frame(status, b64)); sent++; } catch {} };
+  ws.on('open', () => {
+    opened = true;
+    pending.forEach((b, i) => rawSend(i === 0 ? 0 : 1, b));
+    pending = [];
+    if (finishing) rawSend(2, '');
+  });
+  const handleRes = (r) => {
+    const txt = (r.ws || []).map((w) => (w.cw || []).map((c) => { if (c.lg) detected = c.lg; return c.w; }).join('')).join('');
+    // wpgs 动态修正（V2.0）：pgs=rpl 表示本帧替换 rg=[起sn,止sn] 区间的旧结果；apd/无 则追加
+    if (r.pgs === 'rpl' && Array.isArray(r.rg)) { for (let i = r.rg[0]; i <= r.rg[1]; i++) segs.delete(i); }
+    if (r.sn != null) segs.set(r.sn, txt);
+    if (r.ls) segLs = true;
+  };
+  const flushSentence = () => {
+    if (!segLs) return;
+    const full = fullText();
+    segs.clear(); segLs = false;
+      if (full) onSentence(full, detected); // 语种未检出时由上层按 member.lang 兜底
+  };
+  // 强制出句（2026-12-06）：会话终结（宽限超时/引擎报错/对端关闭）但没等到 ls 最终帧时，
+  // 把已积累的中间识别结果直接当定句发出——"说了一整句屏幕毫无反应"的丢句主因就是这个
+  const flushForce = () => {
+    if (dead) return;
+    const full = fullText();
+    segs.clear(); segLs = false;
+    if (full) onSentence(full, detected);
+  };
+  ws.on('message', (d) => {
+    let j; try { j = JSON.parse(d); } catch { return; }
+    if (process.env.XF_DEBUG) console.log('[iat-dbg]', String(d).slice(0, 200));
+    let got = false;
+    if (legacy) {
+      // 老 v2/iat：错误在顶层 code，结果在 data.result（已是对象），结束在 data.status===2
+      if (j.code !== 0) { if (cfg.intl && [11201, 10313, 10105, 10223].includes(j.code)) { intlDead = true; console.log('[ist] 国际站异常 ' + j.code + '（10223=语言后端未开通/未生效），后续 id 会话回退国内 niche'); } flushForce(); onErr('IAT ' + j.code + ': ' + (j.message || '')); close(); return; }
+      if (j.data && j.data.result) { handleRes(j.data.result); got = true; }
+      if (j.data && j.data.status === 2) { flushSentence(); close(); if (onDone) onDone(); return; }
+    } else {
+      if (j.header && j.header.code !== 0) { if (cfg.intl && [11201, 10313, 10105, 10223].includes(j.header.code)) { intlDead = true; console.log('[ist] 国际站异常 ' + j.header.code + '（10223=语言后端未开通/未生效），后续 id 会话回退国内 niche'); } flushForce(); onErr('IAT ' + j.header.code + ': ' + (j.header.message || '')); close(); return; }
+      const t = j.payload && j.payload.result && j.payload.result.text;
+      if (t) { try { handleRes(JSON.parse(Buffer.from(t, 'base64').toString('utf8'))); got = true; } catch {} }
+      // 服务端已出最终帧（status=2）：会话即终结，讯飞随后会关连接。主动关闭并通知重建
+      if (j.header && j.header.status === 2) { flushSentence(); close(); if (onDone) onDone(); return; }
+    }
+    if (!got) return;
+    // 中间识别结果限流广播（400ms）：对方先看到原文草稿，感知延迟从 3s 级降到 0.5s 级
+    if (!segLs && onPartial) {
+      const now = Date.now();
+      if (now - lastPartial > 400) { const cur = fullText(); if (cur) { lastPartial = now; onPartial(cur, detected); } }
+    }
+    if (segLs) flushSentence();
+  });
+  ws.on('error', (e) => { onErr('IAT ws: ' + e.message); close(); });
+  ws.on('close', (c, r) => {
+    if (process.env.XF_DEBUG) console.log('[iat-close]', c, String(r || '').slice(0, 60));
+    // 关键修复：对端关闭（句尾端点后讯飞必关）时通知上层清空 member.iat，
+    // 否则后续音频推进已死的会话被静默吞掉——第一句之后字幕永久失效的根因
+    if (!dead) { dead = false; flushForce(); dead = true; if (onDone) onDone(); }
+  });
+  function push(b64) {
+    if (dead) return;
+    if (!opened) { if (pending.length < 300) pending.push(b64); return; }
+    rawSend(sent === 0 ? 0 : 1, b64);
+  }
+  function finish(b64) { // 发尾帧（status=2）触发服务端立即出最终结果；宽限 6 秒（晚间引擎定句要 5~8s，3s 会把结果掐在门外）
+    if (dead || finishing) return;
+    finishing = true;
+    if (!opened) return;
+    rawSend(sent === 0 ? 0 : 2, b64 || '');
+    setTimeout(() => { flushForce(); close(); }, 6000);
+  }
+  function close() {
+    if (dead) return; dead = true;
+    try { ws.close(); } catch {}
+  }
+  return { push, finish, close };
+}
+
+// 实时语音转写大模型 rtasr_llm（中英+202方言免切）：连续会话不断连、原生中间结果+标点、说完~0.6s定句。
+// 中文成员走这里；印尼语成员仍走 IAT ln=zh|id（autominor 37语种权限需工单，批下来后整体迁移）。
+// 与 iatSession 同接口 {push(b64), finish(), close()}，回调 (text, detected) 同义。
+function rtasrSession(lang, onSentence, onErr, onPartial, onDone) {
+  const host = 'office-api-ast-dx.iflyaisol.com', path = '/ast/communicate/v1';
+  const pad = (n) => String(n).padStart(2, '0');
+  const d = new Date();
+  const utc = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}+0800`;
+  const p = { accessKeyId: XF.apiKey, appId: XF.appId, audio_encode: 'pcm_s16le', lang: 'autodialect', samplerate: '16000', utc, uuid: crypto.randomBytes(16).toString('hex') };
+  const base = Object.keys(p).sort().map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(p[k])).join('&');
+  const signature = crypto.createHmac('sha1', XF.apiSecret).update(base).digest('base64');
+  const ws = new WebSocket(`wss://${host}${path}?${base}&signature=${encodeURIComponent(signature)}`);
+  let opened = false, dead = false, finishing = false, sessionId = '', lastPartial = 0;
+  const pending = [];
+  const raw = (buf) => { try { ws.send(buf); } catch {} };
+  ws.on('open', () => { opened = true; pending.forEach(raw); pending.length = 0; });
+  ws.on('message', (rawMsg) => {
+    let j; try { j = JSON.parse(rawMsg); } catch { return; }
+    let dd = j.data; if (typeof dd === 'string') { try { dd = JSON.parse(dd); } catch { dd = {}; } }
+    dd = dd || {};
+    // 实测信封 {data:{action,sessionId,...},msg_type}，与文档顶层 action 不一致（协议坑，勿改回）
+    const act = dd.action || j.action;
+    if (act === 'started') {
+      sessionId = dd.sessionId || '';
+      if (finishing) finish(); // started 前就收到 end
+      return;
+    }
+    if (act === 'error' || (act === 'end' && String(dd.code || '0') !== '0')) { onErr('RTASR ' + (dd.code || '') + ' ' + (dd.message || '')); close(); return; }
+    const st = dd.cn && dd.cn.st;
+    if (!st) return;
+    let txt = (st.rt || []).map((r) => (r.ws || []).map((w) => (w.cw || []).map((c) => c.w).join('')).join('')).join('');
+    txt = txt.replace(/^[，。、！？；,.!?\s]+/, '').trim(); // 定句帧常带前导标点
+    if (String(st.type) === '0') { if (txt) onSentence(txt, 'zh'); } // 注意：type 实测是字符串 "0"/"1"，勿用 ===0
+    else if (txt && Date.now() - lastPartial > 400) { lastPartial = Date.now(); onPartial(txt, 'zh'); }
+  });
+  ws.on('error', (e) => { onErr('RTASR ws: ' + e.message); close(); });
+  ws.on('close', () => { if (!dead) { dead = true; onDone(); } });
+  function push(b64) {
+    if (dead || finishing) return;
+    const buf = Buffer.from(b64, 'base64');
+    if (!opened) { if (pending.length < 300) pending.push(buf); return; }
+    raw(buf);
+  }
+  function finish() { // 发结束标识，宽限 3 秒收最终帧
+    if (dead || finishing) return;
+    finishing = true;
+    if (!opened || !sessionId) return;
+    raw(Buffer.from(JSON.stringify({ end: true, sessionId })));
+    setTimeout(close, 3000);
+  }
+  function close() { if (dead) return; dead = true; try { ws.close(); } catch {} }
+  return { push, finish, close };
+}
+
+// NiuTrans 机器翻译 POST https://ntrans.xfyun.cn/v2/ots（HMAC-SHA256 + digest 鉴权）
+function mtTranslate(text, from, to) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({
+      common: { app_id: XF.appId },
+      business: { from, to, detect: 0 },
+      data: { text: Buffer.from(text, 'utf8').toString('base64') }
+    });
+    const host = 'ntrans.xfyun.cn', path = '/v2/ots';
+    const date = new Date().toUTCString();
+    const digest = crypto.createHash('sha256').update(body).digest('base64');
+    const sigOrigin = `host: ${host}\ndate: ${date}\nPOST ${path} HTTP/1.1\ndigest: SHA-256=${digest}`;
+    const signature = crypto.createHmac('sha256', XF.apiSecret).update(sigOrigin).digest('base64');
+    const req = https.request({
+      hostname: host, path, method: 'POST', timeout: 10000,
+      headers: {
+        'Content-Type': 'application/json', 'Accept': 'application/json',
+        'Host': host, 'Date': date, 'Digest': `SHA-256=${digest}`,
+        'Authorization': `api_key="${XF.apiKey}", algorithm="hmac-sha256", headers="host date request-line digest", signature="${signature}"`
+      }
+    }, (res) => {
+      let buf = '';
+      res.on('data', (d) => buf += d);
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(buf);
+          if (j.code !== 0) return reject(new Error('MT ' + j.code + ' ' + (j.message || '')));
+          const dst = ((j.data || {}).result || {}).trans_result || {};
+          resolve(String(dst.dst || '').trim());
+        } catch (e) { reject(new Error('MT 响应解析失败')); }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('MT 超时')); });
+    req.write(body); req.end();
+  });
+}
+
+// Spark Lite 翻译（备用通道）
+function sparkTranslate(text, targetName, hint) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(xfSign('spark-api.xf-yun.com', XF.sparkPath));
+    const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error('Spark 超时')); }, 15000);
+    ws.on('open', () => ws.send(JSON.stringify({
+      header: { app_id: XF.appId, status: 2 },
+      parameter: { chat: { domain: XF.sparkDomain, max_tokens: 300 } },
+      payload: { message: { text: [{ role: 'user', content: `${hint || ''}把这句话翻译成${targetName}（按语义意译成自然表达，严禁音译，只输出译文）：\n${text}` }] } }
+    })));
+    let out = '';
+    ws.on('message', (d) => {
+      let j; try { j = JSON.parse(d); } catch { return; }
+      if (j.header && j.header.code !== 0) { clearTimeout(timer); try { ws.close(); } catch {} reject(new Error('Spark ' + j.header.code + ' ' + (j.header.message || ''))); return; }
+      const c = j.payload && j.payload.choices && j.payload.choices.text && j.payload.choices.text[0];
+      if (c && c.content) out += c.content;
+      if (j.header && j.header.status === 2) { clearTimeout(timer); try { ws.close(); } catch {} resolve(out.trim()); }
+    });
+    ws.on('error', (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+// DeepSeek 翻译（OpenAI 兼容）；hint 用于"中文音译还原"等特殊指令
+function deepseekTranslate(text, targetName, hint) {
+  return new Promise((resolve, reject) => {
+    if (!DS.key) return reject(new Error('DS 未配置'));
+    const u = new URL(DS.base.replace(/\/$/, '') + '/chat/completions');
+    const body = JSON.stringify({
+      model: DS.model, max_tokens: 200, temperature: 0.2, thinking: { type: 'disabled' },
+      messages: [{ role: 'user', content: `${hint || ''}把这句话翻译成${targetName}（按语义意译成自然表达，严禁音译，只输出译文）：\n${text}` }]
+    });
+    const req = https.request({
+      hostname: u.hostname, path: u.pathname, method: 'POST', timeout: 8000, // 中转抖动时 8s 内切 NiuTrans，避免整句卡死
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + DS.key }
+    }, (res) => {
+      let buf = '';
+      res.on('data', (d) => buf += d);
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(buf);
+          const c = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+          if (c) resolve(String(c).trim());
+          else reject(new Error('DS 响应无内容: ' + buf.slice(0, 80)));
+        } catch { reject(new Error('DS 解析失败 ' + res.statusCode)); }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('DS 超时')));
+    req.write(body); req.end();
+  });
+}
+
+// 翻译总入口：DeepSeek 优先 → NiuTrans → Spark Lite（hint 透传给 LLM 通道；NiuTrans 统计引擎不需要）
+function translate(text, fromCode, toCode, targetName, hint) {
+  return deepseekTranslate(text, targetName, hint)
+    .catch((e0) => mtTranslate(text, fromCode, toCode).catch((e1) => {
+      if (!/licc/.test(e1.message)) throw new Error(e0.message + ' | ' + e1.message);
+      return sparkTranslate(text, targetName, hint).catch((e2) => { throw new Error(e0.message + ' | ' + e2.message); });
+    }));
+}
+
+function handleAsr(room, member, msg) {
+  if (!XF.appId || !member) return;
+  if (msg.end) {
+    if (member.iatIdle) { clearInterval(member.iatIdle); member.iatIdle = null; }
+    if (member.iat) { member.iat.finish(''); member.iat = null; }
+    return;
+  }
+  if (!member.iat) {
+    if (!xfQuotaOk()) return;
+    const MT = { zh: { code: 'cn', name: '中文' }, en: { code: 'en', name: '英文（English）' }, id: { code: 'id', name: '印尼语（Bahasa Indonesia）' }, vi: { code: 'vi', name: '越南语（Tiếng Việt）' } };
+    const normMt = (s) => String(s).replace(/[，。、！？；,.!?\s]/g, ''); // 比较草稿与定句时忽略标点
+    const hasCJK = (t) => /[一-龥]/.test(t);
+    // 英文站：中英 V2.0 两种语言都认，字幕方向按识别结果文字判定（汉字→zh、拉丁→en），与界面语言无关——
+    // 页面默认英文说中文照样出英文字幕；越南语成员走 IST（输出恒越南文），信任声明语言不再按文字猜（vi 与 en 同为拉丁字母无法区分）
+    const dstOf = (src) => {
+      if (member.site === 'en') {
+        if (src !== 'zh') return 'zh';
+        // 中文说话人 → 翻给对方选的语言（en/vi）；1对1 场景取房间内另一真实成员
+        const ps = rooms.get(room);
+        if (ps) for (const [, m] of ps) if (m !== member && isReal(m) && (m.lang === 'vi' || m.lang === 'en')) return m.lang;
+        return 'en';
+      }
+      return member.dst || (src === 'zh' ? 'id' : 'zh');
+    };
+    const srcLangOf = (detected, text) =>
+      detected === 'id' ? 'id' : detected === 'en' ? 'en' : detected === 'vi' ? 'vi' : (detected === 'zh' || detected === 'cn') ? 'zh'
+      : (member.site === 'en' && text) ? (member.lang === 'vi' ? 'vi' : hasCJK(text) ? 'zh' : /[A-Za-z]/.test(text) ? 'en' : (member.lang || 'zh'))
+      : (member.lang || 'zh');
+    // 识别结果混入中文音译字（引擎把印尼语读音用汉字记音）→ 指示 LLM 先还原再意译，且锁死输出语言
+    const garbleHint = (src, text) => (src === 'id' && hasCJK(text))
+      ? '【注意：下面这段"中文"其实是语音识别把印尼语读音错记成的汉字谐音，不是真正的中文！请先按读音还原出印尼语原句，再把它翻译成中文。最终输出必须是中文，严禁出现拉丁字母或印尼语单词。】' : '';
+    const doTranslate = (text, src, dst, hint) => {
+      const p = translate(text, MT[src].code, MT[dst].code, MT[dst].name, hint);
+      if (!hint || dst !== 'zh') return p;
+      return p.then((tr) => (tr && !hasCJK(tr)) // 还原失败、吐回了印尼语 → 更强指令重试一次
+        ? translate(text, MT[src].code, MT[dst].code, MT[dst].name, hint + '上一次回答不是中文，是错误的。这次只输出中文。')
+        : tr);
+    };
+    // 分流：zh/en 成员→语音听写大模型（中英）V2.0（中英混说都能识别）；id 成员→印尼语听写流式版
+    const zhFactory = process.env.ASR_ZH_ENGINE === 'rtasr' ? rtasrSession : iatSession;
+    // id/vi → iatSession 内部引擎表分流（vi 只有国际站 IST）；zh/en → 中英 V2.0
+    const engine = member.lang === 'id' ? 'id' : member.lang === 'vi' ? 'vi' : 'zh';
+    const factory = engine === 'zh' ? zhFactory : iatSession;
+    const sess = factory(engine,
+      (text, detected) => {
+        const src = srcLangOf(detected, text);
+        const dst = dstOf(src);
+        const peers = rooms.get(room); if (!peers) return;
+        const tSent = Date.now();
+        console.log(`[sub-asr] ${room} ${src} "${String(text).slice(0, 60)}"`); // 识别原文审计（排查"识别不准"用）
+        // 延迟探针：asrWait=最后一次草稿到定句的间隔（≈尾静音+引擎收尾），mt=翻译耗时（spec=1 表示复用了投机翻译结果）
+        const asrWait = member.lastSubP ? tSent - member.lastSubP : -1;
+        if (member.specTimer) { clearTimeout(member.specTimer); member.specTimer = null; }
+        const spec = member.spec; member.spec = null;
+        const usedSpec = !!(spec && normMt(spec.text) === normMt(text));
+        // 对话实录：也发给说话人自己（from===自己时前端渲染成"我"的气泡），双方看到同一段对话；sfp/mid 供云端历史归属与去重
+        const sendSub = (tr) => {
+          const msg = { type: 'sub', from: member.id, name: member.name, lang: src, orig: text, text: tr, sfp: member.fp || '', mid: ++histSeq };
+          histAdd(room, msg);
+          for (const [id, m] of peers) memberSend(m, msg);
+        };
+        if (src === dst) return sendSub(text); // 同语言（如英文站中文用户蹦英文词）直接透传原文
+        // 防御：若识别结果混入中文音译字（引擎降级产物），指示 LLM 先还原印尼语再意译
+        const hint = garbleHint(src, text);
+        const fresh = () => doTranslate(text, src, dst, hint);
+        (usedSpec ? spec.p.then((tr) => tr || fresh()) : fresh()).then((tr) => {
+          console.log(`[sub-timing] ${room} asrWait=${asrWait}ms mt=${Date.now() - tSent}ms spec=${usedSpec ? 1 : 0}`);
+          sendSub(tr);
+        }).catch((e) => console.log(`[sub-error] ${e.message}`));
+      },
+      (err) => {
+        console.log(`[sub-error] ${err}`);
+        // 会话被引擎掐死（10008/10019）：把最近一句投机草稿**抢救**成正式字幕（草稿译文多半已在途/已完成），
+        // 否则这句话直接消失，对方屏幕"不出字"只能重说——体感比慢更糟
+        const sp = member.spec;
+        if (sp && sp.text) {
+          const salvageText = sp.text;
+          const s2 = srcLangOf(null, salvageText); const d2 = dstOf(s2);
+          const emit = (tr) => {
+            const ps = rooms.get(room); if (!ps) return;
+            for (const [, m] of ps) memberSend(m, { type: 'sub', from: member.id, name: member.name, lang: s2, orig: salvageText, text: tr || salvageText });
+          };
+          if (s2 === d2) emit(salvageText);
+          else sp.p.then((tr) => tr || doTranslate(salvageText, s2, d2, garbleHint(s2, salvageText))).then(emit).catch(() => emit(null));
+          console.log(`[sub-salvage] ${room} "${String(salvageText).slice(0, 40)}"`);
+        }
+        cleanup();
+      },
+      (text, detected) => {
+        // 中间结果：原文草稿即时广播（partial 标记，前端灰显，最终译文覆盖）
+        member.lastSubP = Date.now();
+        const peers = rooms.get(room); if (!peers) return;
+        for (const [id, m] of peers) memberSend(m, { type: 'sub', partial: true, from: member.id, name: member.name, lang: srcLangOf(detected, text), orig: text });
+        // 投机翻译：草稿 450ms 无变化（说话人停顿）就先翻，定句文本一致时直接复用，省掉定句后的翻译等待
+        const src = srcLangOf(detected, text); const dst = dstOf(src);
+        if (src === dst) return;
+        if (member.specTimer) clearTimeout(member.specTimer);
+        member.specTimer = setTimeout(() => {
+          member.specTimer = null;
+          const hint = garbleHint(src, text);
+          const specText = text;
+          // 译文草稿提前上屏：投机翻译一完成（定句还没到、草稿未变）就先推灰字**译文**，
+          // 用户不用等"识别收尾→定句→翻译"整条串行，体感快 ~1s；定句后正式译文覆盖洗白
+          const p = doTranslate(specText, src, dst, hint).then((tr) => {
+            if (tr && member.spec && member.spec.text === specText) {
+              const ps = rooms.get(room);
+              if (ps) for (const [, m] of ps) memberSend(m, { type: 'sub', partial: true, trans: tr, from: member.id, name: member.name, lang: src, orig: specText });
+            }
+            return tr;
+          }).catch(() => null);
+          member.spec = { text: specText, p };
+        }, 450);
+      },
+      () => cleanup() // 端点到达/连接关闭 → 清空，下一块音频自动新建会话（否则第一句后字幕失效）
+    );
+    function cleanup() {
+      if (member.specTimer) { clearTimeout(member.specTimer); member.specTimer = null; }
+      member.spec = null;
+      if (member.iat !== sess) return;
+      member.iat = null;
+      if (member.iatIdle) { clearInterval(member.iatIdle); member.iatIdle = null; }
+    }
+    member.iat = sess;
+    member.iatTs = Date.now();
+    member.iatIdle = setInterval(() => {
+      if (Date.now() - member.iatTs > 30000) {
+        if (member.iat) member.iat.close();
+        member.iat = null; clearInterval(member.iatIdle); member.iatIdle = null;
+      }
+    }, 10000);
+  }
+  member.iatTs = Date.now();
+  if (msg.chunk) member.iat.push(msg.chunk);
+}
+
+// ---------- NERTC token 签发（网易云信实时音视频，验证/接入用） ----------
+// 官方算法（doc server-apis/TcxNDAxMTI）：signature = sha1hex(appKey + uid + curTimeMs + ttlSec + channelName + appSecret)
+// token = base64( {"signature":...,"curTime":<毫秒>,"ttl":<秒>} )。注意是 SHA1，不是 SHA256！
+const NERTC_APPKEY = process.env.NERTC_APPKEY || '';
+const NERTC_SECRET = process.env.NERTC_SECRET || '';
+function nertcToken(channelName, uid, ttlSec) {
+  const curTime = Date.now();
+  const ttl = Math.min(ttlSec || 3600, 86400);
+  const signature = crypto.createHash('sha1').update(`${NERTC_APPKEY}${uid}${curTime}${ttl}${channelName}${NERTC_SECRET}`).digest('hex');
+  return Buffer.from(JSON.stringify({ signature, curTime, ttl }), 'utf8').toString('base64');
+}
+function handleNertcToken(req, res, u) {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (!NERTC_APPKEY || !NERTC_SECRET) { res.writeHead(503); return res.end('{"error":"NERTC 未配置"}'); }
+  const ip = clientIp(req);
+  if (rlHit('ntk:' + ip, 10, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); } // 10 次/分钟/IP
+  // 主应用接入模式：客户端传进房时下发的 ntk（票据），服务端反查成员并**用成员自己的 nuid** 签名（2026-12-07 安全加固：
+  // 此前零鉴权=任何人可为任意房间签发令牌旁听通话+计费炸弹）
+  const site = u.searchParams.get('site') === 'en' ? 'en' : 'id';
+  const roomRaw = String(u.searchParams.get('room') || '').trim().toUpperCase().slice(0, 12);
+  const channel = site + '-' + roomRaw;
+  const tk = String(u.searchParams.get('tk') || '');
+  let owner = null;
+  if (tk) { const ps = rooms.get(roomKey(site, roomRaw)); if (ps) for (const [, m] of ps) if (m.ntk === tk) { owner = m; break; } }
+  if (!owner) { res.writeHead(403); return res.end('{"error":"tk"}'); }
+  res.end(JSON.stringify({ appkey: NERTC_APPKEY, token: nertcToken(channel, owner.nuid, 1800), uid: owner.nuid, channel }));
+}
+
+// 火山引擎 RTC token（2026-12-07 准备，RTC_ENGINE=volc 才生效）：同样绑定 ntk 票据+限流，roomId/userId 与签发严格一致
+function handleVolcToken(req, res, u) {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (!VOLC.appId || !VOLC.appKey) { res.writeHead(503); return res.end('{"error":"volc 未配置"}'); }
+  const ip = clientIp(req);
+  if (rlHit('volc:' + ip, 10, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); }
+  const site = u.searchParams.get('site') === 'en' ? 'en' : 'id';
+  const roomRaw = String(u.searchParams.get('room') || '').trim().toUpperCase().slice(0, 12);
+  const volcRoom = site + '-' + roomRaw; // 与 joinRoom 下发的 rtc.room 一致
+  const tk = String(u.searchParams.get('tk') || '');
+  let owner = null;
+  if (tk) { const ps = rooms.get(roomKey(site, roomRaw)); if (ps) for (const [, m] of ps) if (m.ntk === tk) { owner = m; break; } }
+  if (!owner) { res.writeHead(403); return res.end('{"error":"tk"}'); }
+  if (RTC_ENGINE !== 'volc' && owner.rtcPref !== 'volc') { res.writeHead(403); return res.end('{"error":"engine"}'); } // 仅全局切换或本成员以 ?rtc=volc 进房时可签
+  res.end(JSON.stringify({ appId: VOLC.appId, room: volcRoom, uid: String(owner.nuid), token: volcToken(volcRoom, String(owner.nuid), 86400) }));
+}
+
+// 邀请短时令牌（2026-12-09 业主：分享链接免密进房，1 小时失效）：房主带 room+pass 铸一个随机 token，
+// 客人点链接带 token 即可进房（URL 不暴露密码）。1 小时内可重复用（拉多人/重开）。铸令牌需正确密码。
+function handleInvite(req, res, u) {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  const ip = clientIp(req);
+  if (rlHit('invite:' + ip, 20, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); }
+  const site = u.searchParams.get('site') === 'en' ? 'en' : 'id';
+  const roomRaw = String(u.searchParams.get('room') || '').trim().toUpperCase().slice(0, 12);
+  const pass = String(u.searchParams.get('pass') || '');
+  const rk = roomKey(site, roomRaw);
+  if (!rk) { res.writeHead(400); return res.end('{"error":"noroom"}'); }
+  if (!checkPass(roomRaw, pass)) { rlHit('badpass:' + ip, 6, 60000); return res.end('{"error":"badpass"}'); }
+  const token = mintInvite(rk);
+  res.end(JSON.stringify({ token, expireIn: 3600 }));
+}
+
+// ---------- 客户端错误上报（远程排障用） ----------
+async function handleLog(req, res) {
+  if (rlHit('log:' + clientIp(req), 120, 60000)) { res.writeHead(429); return res.end(); } // 120 条/分钟/IP（M4：防日志灌入）
+  const body = await readBody(req);
+  if (body && body.msg) console.log(`[client:${body.ua || '?'}] ${String(body.msg).slice(0, 300)}`);
+  res.writeHead(204); res.end();
+}
+
+// ---------- 静态文件 ----------
+const server = http.createServer((req, res) => {
+  // 英文站 /vn/en/* 经 nginx 剥掉 /vn 后到 node 是 /en/*：API 也要剥 /en 前缀，
+  // 否则 api/turn、api/poll、api/nertc/token、api/version 在英文站全部 404（2026-12-06 实锤：英文站此前 TURN/轮询兜底/NERTC 静默失效，只剩 WS 能用）
+  if (req.url.startsWith('/en/')) req.url = req.url.slice(3);
+  if (req.url.startsWith('/api/poll')) { handlePoll(req, res); return; }
+  if (req.url.split('?')[0] === '/api/log') { handleLog(req, res); return; }
+  if (req.url.split('?')[0] === '/api/nertc/token') { handleNertcToken(req, res, new URL(req.url, 'http://x')); return; }
+  if (req.url.split('?')[0] === '/api/volc/token') { handleVolcToken(req, res, new URL(req.url, 'http://x')); return; }
+  if (req.url.split('?')[0] === '/api/invite') { handleInvite(req, res, new URL(req.url, 'http://x')); return; }
+  if (req.url.split('?')[0] === '/api/version') { // 前端轮询：index.html 的 mtime，部署后旧页面自动刷新
+    let v = 0; try { v = fs.statSync(path.join(ROOT, 'index.html')).mtimeMs; } catch {}
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ v: Math.round(v) }));
+  }
+  let p = decodeURIComponent(req.url.split('?')[0]);
+  if (p === '/' || p === '/en' || p === '/en/') p = '/index.html'; // /video/en = 英文站入口（前端按路径切英文 UI）
+  if (p.startsWith('/en/')) p = p.slice(3); // 英文站相对路径资源（nertc SDK/wasm）落回同一 public 根：/en/nertc/x → /nertc/x（2026-12-06 修复：此前 404 导致英文站从未加载 NERTC）
+  const file = path.join(ROOT, path.normalize(p));
+  if (!file.startsWith(ROOT)) { res.writeHead(403); return res.end('Forbidden'); }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('Not Found'); }
+    // SDK/wasm/js 文件名带版本号，缓存 30 天省掉每次 1.25MB 重下；index.html 仍 no-cache（前端 /api/version 轮询 mtime 自动刷新）
+    const cc = /\.(js|wasm)$/i.test(file) ? 'public, max-age=2592000, immutable' : 'no-cache';
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': cc });
+    res.end(data);
+  });
+});
+
+// ---------- WebSocket 信令 ----------
+const wss = new WebSocketServer({ server });
+
+wss.on('connection', (ws, req) => {
+  ws._ip = req ? clientIp(req) : '?';
+  // 联邦桥入口（SG 经 nginx /video/bridge 拨入，剥前缀后 node 见 /bridge）
+  if (req && (req.url === '/bridge' || req.url.startsWith('/bridge?'))) {
+    if (!BRIDGE_SECRET) { ws.close(); return; }
+    ws.once('message', (raw) => {
+      let h; try { h = JSON.parse(raw); } catch { ws.close(); return; }
+      if (h.t !== 'hello' || h.secret !== BRIDGE_SECRET) { ws.close(); return; }
+      if (bridge && bridge !== ws) { try { bridge.close(); } catch {} }
+      bridge = ws;
+      console.log('[bridge] accepted from', h.server);
+      ws.on('message', onBridgeMsg);
+      bridgeKeepalive(ws);
+      ws.on('close', () => { if (bridge === ws) bridgeDown(); });
+      ws.on('error', () => {});
+      bridgeResync();
+    });
+    return;
+  }
+
+  let ctx = null; // {room, clientId}
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+
+    if (msg.type === 'auth') {
+      // auth 不带房间号，密码暂存，真正校验挪到 join（按房间查 ROOM_PASS，见 checkPass）
+      ws._pass = String(msg.password || '');
+      if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'auth-ok' }));
+      return;
+    }
+
+    if (msg.type === 'join') {
+      if (ctx) return; // 一个连接只能加入一次
+      if (rlHit('join:' + ws._ip, 12, 60000)) { ws.send(JSON.stringify({ type: 'auth-fail', error: 'wait' })); return; }
+      // 密码或有效邀请令牌二选一（令牌无状态自校验、1 小时失效、绑定房间，跨机可验）
+      let passOk = checkPass(msg.room, ws._pass);
+      if (!passOk && msg.invite) {
+        if (checkInvite(msg.invite, roomKey(msg.site, msg.room))) passOk = true;
+      }
+      if (!passOk) { rlHit('badpass:' + ws._ip, 6, 60000); ws.send(JSON.stringify({ type: 'auth-fail' })); return; }
+      const r = joinRoom('ws', { ws }, msg.room, msg.name, msg.lang, msg.dst, msg.site, msg.fp, msg.rtc);
+      if (r.error) { ws.send(JSON.stringify({ type: 'auth-fail', error: r.error })); return; }
+      ctx = { room: r.room, clientId: r.clientId, member: r.member };
+      ws.send(JSON.stringify({ type: 'joined', room: r.room, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room), isHost: !!r.member.isHost }));
+      return;
+    }
+
+    if (!ctx) return;
+    if (msg.type === 'leave') { leaveRoom(ctx.room, ctx.clientId); ctx = null; return; }
+    if (msg.type === 'act') { if (ctx.member) ctx.member.lastAct = Date.now(); return; } // ③ app 级心跳（JS 冻结即停发）
+    if (msg.type === 'asr') { handleAsr(ctx.room, ctx.member, msg); return; }
+    if (['offer', 'answer'].includes(msg.type)) console.log(`[relay] ${ctx.room} ${msg.type} ${ctx.clientId}→${msg.to}`);
+    relay(ctx.room, ctx.clientId, msg.to, msg);
+  });
+
+  ws.on('pong', () => { if (ctx && ctx.member) ctx.member.dead = false; });
+  ws.on('close', () => { if (ctx) leaveRoom(ctx.room, ctx.clientId); });
+  ws.on('error', () => { if (ctx) leaveRoom(ctx.room, ctx.clientId); });
+});
+
+server.listen(PORT, HOST, () => {
+  const nets = Object.values(os.networkInterfaces()).flat().filter(Boolean);
+  const ipv4 = nets.filter((n) => n.family === 'IPv4' && !n.internal).map((n) => n.address);
+  console.log(`视频通话服务已启动:`);
+  console.log(`  本机:   http://localhost:${PORT}`);
+  for (const ip of ipv4) console.log(`  局域网: http://${ip}:${PORT}`);
+});

@@ -1,0 +1,1609 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<!-- 地理导流脚本已于 2026-12-06 暂时移除（用户要求），原文与恢复方法见迁移报告第十节 -->
+<script src="nertc/NIM_Web_NERTC_v5.8.35.js"></script>
+<title>视频通话</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --line:#2a3444;
+  --text:#e6edf3; --sub:#8b98a9; --accent:#2f81f7; --accent2:#1f6feb;
+  --danger:#f85149; --ok:#3fb950; --warn:#d29922;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{height:100dvh;height:var(--app-h,100dvh)}
+body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;display:flex;flex-direction:column;overflow:hidden;touch-action:manipulation}
+header{display:flex;align-items:center;gap:12px;padding:calc(12px + env(safe-area-inset-top)) 18px 12px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}
+header h1 .logo{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#8957e5);display:inline-flex;align-items:center;justify-content:center;font-size:13px}
+#status{margin-left:auto;margin-right:auto;display:flex;align-items:center;gap:6px;color:var(--sub);font-size:12px;white-space:nowrap}
+#langSelect{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:2px 6px;font-size:13px;outline:none;cursor:pointer;margin-right:8px;font-family:inherit;max-width:132px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#langSelect:focus{border-color:var(--accent)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--sub);flex:none}
+.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--danger)}
+#roomBadge{display:none;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:4px 10px;font-size:13px}
+#roomBadge b{color:var(--accent);letter-spacing:1px}
+main{flex:1;position:relative;overflow:hidden}
+/* 大厅 */
+#lobby{position:absolute;inset:0;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:16px 16px calc(20px + env(safe-area-inset-bottom));background:radial-gradient(1200px 600px at 50% -10%,#1b2a4555,transparent)}
+.card{width:min(400px,92vw);margin:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px 22px 24px;box-shadow:0 20px 60px #0008}
+/* 高级设置折叠：保证昵称/房间号/密码+加入按钮首屏完整可见 */
+details.adv{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+details.adv summary{list-style:none;cursor:pointer;font-size:13px;color:var(--accent);display:flex;align-items:center;gap:6px;user-select:none}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary::before{content:'▸';transition:transform .15s}
+details.adv[open] summary::before{transform:rotate(90deg)}
+.card h2{font-size:20px;margin-bottom:4px}
+.card p.sub{color:var(--sub);margin-bottom:8px;font-size:13px}
+label.f{display:block;color:var(--sub);font-size:12px;margin:10px 0 5px}
+/* font-size 必须 ≥16px：iOS Safari 聚焦小字号输入框会强制放大页面且不还原（通话界面被裁切的根因） */
+input[type=text],input[type=password],select{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 12px;font-size:16px;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+button{cursor:pointer;border:none;border-radius:10px;font-size:14px;font-family:inherit}
+.btn{padding:10px 16px;background:var(--panel2);color:var(--text);border:1px solid var(--line)}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent2);border-color:var(--accent2);color:#fff;width:100%;padding:12px;font-size:16px;margin-top:16px}
+.btn.primary:hover{filter:brightness(1.1)}
+.btn.primary:disabled{opacity:.5;cursor:default}
+/* 通话界面（微信风格沉浸式） */
+body.incall header{display:none}
+#stage{position:absolute;inset:0;display:none}
+#grid{position:absolute;inset:0;display:grid;gap:2px;padding:0;overflow:auto;background:#000;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));grid-auto-rows:minmax(240px,1fr)}
+.cell{position:relative;background:#000;overflow:hidden;min-height:0;display:flex;align-items:center;justify-content:center}
+.cell video{width:100%;height:100%;object-fit:cover;background:#000}
+.cell .tag{position:absolute;left:10px;bottom:calc(116px + env(safe-area-inset-bottom));background:#000a;border-radius:6px;padding:2px 8px;font-size:12px;display:flex;align-items:center;gap:6px;backdrop-filter:blur(4px)}
+/* 对话实录（2026-12-06 取代单句字幕）：双方气泡累积，新句在底部冒出、旧句向上滚动更替 */
+#talk{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(104px + env(safe-area-inset-bottom));width:92%;max-width:560px;max-height:32vh;overflow-y:auto;display:none;flex-direction:column;gap:6px;z-index:5;scrollbar-width:none;touch-action:pan-y}
+#talk::-webkit-scrollbar{display:none}
+#talk .tl{align-self:flex-start;max-width:84%;background:rgba(0,0,0,.55);border-radius:12px;padding:7px 11px;color:#fff;backdrop-filter:blur(4px);text-shadow:0 1px 3px #000;word-break:break-word}
+#talk .tl.me{align-self:flex-end;background:rgba(47,129,247,.5)}
+#talk .tl .who{font-size:11px;opacity:.72;margin-bottom:2px}
+#talk .tl .tr{font-size:clamp(16px,4.4vw,20px);font-weight:700;line-height:1.3}
+#talk .tl .tr.draft{opacity:.72;font-weight:400;font-style:italic}
+#talk .tl .og{font-size:clamp(12px,3.2vw,14px);color:#c6d1de;margin-top:3px}
+.cell .placeholder{position:absolute;inset:0;color:var(--sub);font-size:13px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:#10151c}
+.cell .placeholder .avatar{width:64px;height:64px;border-radius:50%;background:linear-gradient(135deg,#2f81f7,#8957e5);display:flex;align-items:center;justify-content:center;font-size:26px;color:#fff;font-weight:600}
+/* 顶部信息条 */
+#callTop{position:absolute;top:0;left:0;right:0;z-index:10;display:flex;align-items:flex-start;padding:calc(10px + env(safe-area-inset-top)) 14px 30px;background:linear-gradient(#000a,transparent);color:#fff;pointer-events:none}
+#callRoom{display:flex;align-items:center;gap:6px;background:#00000059;border-radius:8px;padding:4px 9px;font-size:12px;backdrop-filter:blur(6px);pointer-events:auto}
+#callRoom b{color:#4da3ff;letter-spacing:1px}
+#callRoom button{background:none;border:none;color:#fff;font-size:13px;cursor:pointer;padding:0 2px}
+#callCenter{position:absolute;left:50%;transform:translateX(-50%);top:calc(8px + env(safe-area-inset-top));text-align:center;max-width:50vw}
+#callName{font-size:15px;font-weight:600;text-shadow:0 1px 3px #0009;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#callTime{font-size:12px;color:#ffffffb3;margin-top:1px;text-shadow:0 1px 3px #0009}
+#callStatus{margin-left:auto;display:flex;align-items:center;gap:5px;font-size:11px;color:#ffffffb3;pointer-events:auto;white-space:nowrap}
+/* 底部控制条 */
+#controls{position:absolute;left:0;right:0;bottom:0;z-index:10;display:flex;align-items:flex-start;justify-content:center;gap:16px;padding:24px 12px calc(26px + env(safe-area-inset-bottom));background:linear-gradient(transparent,#000000b3)}
+.ctrl{position:relative;width:54px;height:54px;min-width:0;border-radius:50%;background:#ffffff29;border:none;color:#fff;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(8px);transition:.15s}
+.ctrl .ic{font-size:20px;line-height:1}
+.ctrl .lb{position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);font-size:10px;color:#ffffffc4;white-space:nowrap}
+.ctrl:hover{transform:translateY(-3px);background:#ffffff40}
+/* 开关态统一：开启=微信绿，关闭=深灰+灰度图标（旧版两种半透明灰几乎无法区分） */
+#micBtn:not(.off),#camBtn:not(.off){background:#07c160}
+.ctrl.off{background:#00000073}
+.ctrl.off .ic{filter:grayscale(1) brightness(1.5)}
+.ctrl.active{background:#07c160}
+.ctrl.leave{background:#fa5151;width:62px;height:62px}
+.ctrl.leave .ic{font-size:24px}
+#count{display:none}
+#toast{position:fixed;top:calc(64px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:var(--accent2);color:#fff;padding:8px 18px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:99}
+#toast.show{opacity:1}
+#toast.err{background:#b62324}
+.hint{margin-top:14px;color:var(--sub);font-size:12px;text-align:center}
+.mb{display:none}
+/* ---------- 移动端（窄屏或矮屏/横屏都按手机布局） ---------- */
+@media (max-width:640px),(max-height:460px){
+  header{padding:8px 10px;gap:8px}
+  header h1 .ttl{display:none}
+  #roomBadge{padding:3px 8px;font-size:12px;gap:6px}
+  #roomBadge .dsk{display:none}
+  #roomBadge .mb{display:inline}
+  #langSelect{padding:3px 4px;font-size:11px;margin-right:4px;max-width:104px}
+  #status{gap:4px;font-size:11px}
+  #statusText{max-width:70px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .card{padding:20px}
+  /* 对方画面占满全屏，本地画面变右上角悬浮小窗 */
+  #grid{grid-template-columns:1fr;grid-auto-rows:minmax(160px,1fr);gap:2px}
+  .cell[data-id="local"]{position:absolute;top:calc(64px + env(safe-area-inset-top));right:12px;left:auto;width:28%;min-width:0;max-width:130px;aspect-ratio:3/4;border-radius:12px;z-index:6;box-shadow:0 6px 20px #000a}
+  .cell[data-id="local"] .placeholder .avatar{width:40px;height:40px;font-size:16px}
+  /* 自绘镜像：仅本地显示层翻转（推流/对方画面不受影响），由 applySelfMirror 按前置摄像头+非iOS 挂类 */
+  .cell[data-id="local"].mir video{transform:scaleX(-1)}
+  .cell[data-id="local"] .tag{font-size:10px;padding:1px 6px;left:6px;bottom:6px}
+  /* 没人时本地画面占满 */
+  #grid.solo .cell[data-id="local"]{position:static;width:auto;max-width:none;aspect-ratio:auto;border-radius:0;box-shadow:none}
+  /* 1对1：点小窗把自己切成大窗、对方缩成右上角小窗（微信式主画面互换） */
+  #grid.selfmain .cell[data-id="local"]{position:static;width:auto;max-width:none;aspect-ratio:auto;border-radius:0;box-shadow:none}
+  #grid.selfmain .cell:not([data-id="local"]){position:absolute;top:calc(64px + env(safe-area-inset-top));right:12px;left:auto;width:28%;min-width:0;max-width:130px;aspect-ratio:3/4;border-radius:12px;z-index:6;box-shadow:0 6px 20px #000a}
+  #grid.selfmain .cell:not([data-id="local"]) .tag{font-size:10px;padding:1px 6px;left:6px;bottom:6px}
+  #controls{gap:14px;padding:20px 10px calc(22px + env(safe-area-inset-bottom))}
+  .ctrl{width:50px;height:50px}
+  .ctrl .ic{font-size:18px}
+  .ctrl.leave{width:56px;height:56px}
+  #toast{font-size:12px;max-width:90vw;text-align:center}
+}
+/* 横屏矮窗口：压缩头部与控制栏，画面区最大化 */
+@media (orientation:landscape) and (max-height:460px){
+  header{padding:calc(6px + env(safe-area-inset-top)) 10px 6px}
+  #controls{padding:14px 10px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(transparent,#00000099)}
+  .ctrl{width:44px;height:44px}
+  .ctrl .ic{font-size:16px}
+  .ctrl.leave{width:50px;height:50px}
+  .cell[data-id="local"]{width:18%;max-width:110px;top:calc(52px + env(safe-area-inset-top));right:10px}
+}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="logo">📹</span><span class="ttl" data-i18n="appTitle">云视频通话</span></h1>
+  <div id="roomBadge"><span data-i18n="room">房间</span> <b id="roomName"></b>
+    <button class="btn" style="padding:2px 10px;font-size:12px" onclick="copyInvite()"><span class="dsk" data-i18n="copyLink">复制链接</span><span class="mb">🔗</span></button>
+  </div>
+  <div id="status">
+    <span class="dot" id="statusDot"></span><span id="statusText">未连接</span>
+  </div>
+  <select id="langSelect" onchange="setLang(this.value)" title="Language"><!-- 选项由启动脚本按站点生成 --></select>
+</header>
+
+<main>
+  <div id="lobby">
+    <div class="card">
+      <h2 data-i18n="lobbyTitle">开始视频通话</h2>
+      <p class="sub" data-i18n="lobbySub">输入房间号，把邀请链接发给对方即可连接</p>
+      <label class="f" data-i18n="nameLabel">昵称</label>
+      <input type="text" id="nameInput" data-i18n-ph="namePh" placeholder="你的昵称" maxlength="24">
+      <label class="f" data-i18n="roomLabel">房间号</label>
+      <input type="text" id="roomInput" data-i18n-ph="roomPh" placeholder="例如 MEET-123" maxlength="12">
+      <label class="f" data-i18n="passLabel">访问密码</label>
+      <input type="password" id="passInput" data-i18n-ph="passPh" placeholder="请输入访问密码" maxlength="64">
+      <div class="hint" id="langHint" style="margin:-2px 0 10px"></div>
+      <details class="adv">
+        <summary data-i18n="advToggle">高级设置（画质 / 设备）</summary>
+        <label class="f" data-i18n="qualityLabel">画质</label>
+        <select id="qualitySelect">
+          <option value="480" selected data-i18n="qSmooth">流畅（省流量）</option>
+          <option value="720" data-i18n="qStd">标准 720P</option>
+          <option value="1080" data-i18n="qHd">高清 1080P</option>
+        </select>
+        <label class="f" data-i18n="camLabel">摄像头</label>
+        <select id="camSelect"></select>
+        <label class="f" data-i18n="micLabel">麦克风</label>
+        <select id="micSelect"></select>
+      </details>
+      <button class="btn primary" id="joinBtn" data-i18n="join" onclick="join()">加入通话</button>
+      <div class="hint" data-i18n="hint">首次加入需允许浏览器使用摄像头和麦克风</div>
+    </div>
+  </div>
+
+  <div id="stage">
+    <div id="callTop">
+      <div id="callRoom"><span data-i18n="room">房间</span> <b id="roomName2"></b><button data-i18n-title="copyLink" title="复制链接" onclick="copyInvite()">🔗</button></div>
+      <div id="callCenter"><div id="callName">通话中</div><div id="callTime">00:00</div></div>
+      <div id="callStatus"><span class="dot" id="callDot"></span><span class="st"></span></div>
+    </div>
+    <div id="grid"></div>
+    <div id="talk"></div>
+    <div id="controls">
+      <button class="ctrl" id="micBtn" data-i18n-title="micTitle" title="麦克风" onclick="toggleMic()"><span class="ic">🎤</span><span class="lb" data-i18n="lbMic">麦克风</span></button>
+      <button class="ctrl" id="camBtn" data-i18n-title="camTitle" title="摄像头" onclick="toggleCam()"><span class="ic">🎥</span><span class="lb" data-i18n="lbCam">摄像头</span></button>
+      <button class="ctrl" id="flipBtn" style="display:none" data-i18n-title="flipTitle" title="翻转摄像头" onclick="switchCamera()"><span class="ic">🔄</span><span class="lb" data-i18n="lbFlip">翻转</span></button>
+      <button class="ctrl" id="subBtn" data-i18n-title="subTitle" title="实时翻译字幕" onclick="toggleSubs()"><span class="ic">🌐</span><span class="lb" data-i18n="lbSub">字幕</span></button>
+      <button class="ctrl leave" id="leaveBtn" data-i18n-title="leaveTitle" title="挂断" onclick="leave()"><span class="ic">📞</span><span class="lb" data-i18n="lbLeave">挂断</span></button>
+    </div>
+  </div>
+</main>
+<div id="toast"></div>
+<div id="nertcInit" style="display:none"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const grid = $('#grid'), toast = $('#toast');
+// WebRTC P2P 回退已于 2026-12-10 彻底移除（媒体只走第三方 SFU：火山/云信），STUN/TURN/iceConfig/loadTurn/toggleRelay/rescuePeer 全部删除。
+
+// ---------- 多语言 ----------
+const I18N = {
+  zh: {
+    docTitle: '视频通话', appTitle: '云视频通话',
+    room: '房间', copyLink: '复制链接',
+    stIdle: '未连接', stConnecting: '连接中', stConnected: '已连接', stClosed: '信令已断开', stReconn: '连接断开，重连中…',
+    lobbyTitle: '开始视频通话', lobbySub: '输入房间号，把邀请链接发给对方即可连接',
+    nameLabel: '昵称', namePh: '你的昵称', roomLabel: '房间号', roomPh: '例如 MEET-123',
+    passLabel: '访问密码', passPh: '请输入访问密码', badPass: '密码错误',
+    connectedPoll: '已连接（兼容模式）', connFail: '无法连接服务器', fullMsg: '当前在线人数已满（私人服务），请稍后再试',
+    camLabel: '摄像头', micLabel: '麦克风',
+    qualityLabel: '画质', qSmooth: '流畅（省流量）', qStd: '标准 720P', qHd: '高清 1080P',
+    join: '加入通话', joining: '连接中…', hint: '首次加入需允许浏览器使用摄像头和麦克风',
+    noRoom: '请输入房间号', noMedia: '无法访问摄像头/麦克风，将以仅接收模式加入',
+    waiting: '等待对方视频…', camOff: '摄像头已关闭', me: '我', meSuffix: '（我）',
+    online: n => n + ' 人在线',
+    noMic: '当前没有麦克风',
+    copied: '邀请链接已复制', copyPrompt: '复制此链接发给对方：',
+    micTitle: '麦克风', camTitle: '摄像头', leaveTitle: '挂断',
+    lbMic: '麦克风', lbCam: '摄像头', lbFlip: '翻转', lbLeave: '挂断',
+    flipTitle: '翻转摄像头（前/后）', oneCam: '只有一个摄像头', camSwitched: '已切换摄像头', peerLeft: '对方已离开，返回大厅', guestName: '朋友', hostLeft: '房主已离开，等待返回', roomDissolved: '房主已离开，房间已解散', hostBack: '房主已返回',
+    lbSub: '字幕', subTitle: '实时翻译字幕（说你的语言，对方看译文）',
+    advToggle: '高级设置（画质 / 设备）',
+    subOn: '翻译字幕已开启，正常说话即可', subOff: '已关闭翻译字幕', subNeedMic: '需要麦克风才能开启字幕', idleHangup: '已 1 分钟无交流，通话自动结束（重新点加入即可）',
+    inCall: '通话中',
+    verUpd: '页面已更新，挂断后自动刷新',
+    defCam: '摄像头', defMic: '麦克风', guest: '访客'
+  },
+  id: {
+    docTitle: 'Panggilan Video', appTitle: 'Panggilan Video',
+    room: 'Ruang', copyLink: 'Salin tautan',
+    stIdle: 'Tidak terhubung', stConnecting: 'Menghubungkan', stConnected: 'Terhubung', stClosed: 'Sinyal terputus', stReconn: 'Terputus, menyambung ulang…',
+    lobbyTitle: 'Mulai Panggilan Video', lobbySub: 'Masukkan nomor ruang, kirim tautan undangan ke lawan bicara untuk terhubung',
+    nameLabel: 'Nama', namePh: 'Nama kamu', roomLabel: 'Nomor Ruang', roomPh: 'Misalnya MEET-123',
+    passLabel: 'Kata Sandi', passPh: 'Masukkan kata sandi', badPass: 'Kata sandi salah',
+    connectedPoll: 'Terhubung (mode kompatibel)', connFail: 'Tidak dapat terhubung ke server', fullMsg: 'Layanan sedang penuh (penggunaan pribadi), coba lagi nanti',
+    camLabel: 'Kamera', micLabel: 'Mikrofon',
+    qualityLabel: 'Kualitas', qSmooth: 'Lancar (hemat kuota)', qStd: 'Standar 720P', qHd: 'HD 1080P',
+    join: 'Gabung Panggilan', joining: 'Menghubungkan…', hint: 'Izinkan browser mengakses kamera dan mikrofon saat pertama kali bergabung',
+    noRoom: 'Masukkan nomor ruang', noMedia: 'Tidak dapat mengakses kamera/mikrofon, bergabung dalam mode terima saja',
+    waiting: 'Menunggu video lawan…', camOff: 'Kamera nonaktif', me: 'Saya', meSuffix: ' (saya)',
+    online: n => n + ' peserta online',
+    noMic: 'Tidak ada mikrofon',
+    copied: 'Tautan undangan disalin', copyPrompt: 'Salin tautan ini dan kirim ke lawan bicara:',
+    micTitle: 'Mikrofon', camTitle: 'Kamera', leaveTitle: 'Akhiri panggilan',
+    lbMic: 'Mikrofon', lbCam: 'Kamera', lbFlip: 'Balik', lbLeave: 'Akhiri',
+    flipTitle: 'Balik kamera (depan/belakang)', oneCam: 'Hanya ada satu kamera', camSwitched: 'Kamera dialihkan', peerLeft: 'Pasangan keluar, kembali ke lobi', guestName: 'Teman', hostLeft: 'Pemilik ruang pergi, menunggu kembali', roomDissolved: 'Pemilik ruang pergi, ruang dibubarkan', hostBack: 'Pemilik ruang kembali',
+    lbSub: 'Subtitel', subTitle: 'Subtitel terjemahan langsung (bicara bahasa Anda, lawan bicara melihat terjemahannya)',
+    advToggle: 'Pengaturan lanjutan (bahasa / kualitas / perangkat)',
+    subOn: 'Subtitel aktif, silakan bicara', subOff: 'Subtitel dimatikan', subNeedMic: 'Perlu mikrofon untuk subtitel', idleHangup: 'Tidak ada percakapan 1 menit — panggilan ditutup otomatis (ketuk Gabung lagi)',
+    inCall: 'Panggilan',
+    verUpd: 'Halaman diperbarui, muat ulang otomatis setelah panggilan berakhir',
+    defCam: 'Kamera', defMic: 'Mikrofon', guest: 'Tamu'
+  },
+  en: {
+    docTitle: 'Video Call', appTitle: 'Cloud Video Call',
+    room: 'Room', copyLink: 'Copy link',
+    stIdle: 'Not connected', stConnecting: 'Connecting', stConnected: 'Connected', stClosed: 'Signaling disconnected', stReconn: 'Disconnected — reconnecting…',
+    lobbyTitle: 'Start a Video Call', lobbySub: 'Enter a room number and send the invite link to the other person',
+    nameLabel: 'Nickname', namePh: 'Your nickname', roomLabel: 'Room Number', roomPh: 'e.g. MEET-123',
+    passLabel: 'Passcode', passPh: 'Enter passcode', badPass: 'Wrong passcode',
+    connectedPoll: 'Connected (compat mode)', connFail: 'Cannot reach server', fullMsg: 'Service is at capacity (private use), try again later',
+    camLabel: 'Camera', micLabel: 'Microphone',
+    qualityLabel: 'Quality', qSmooth: 'Smooth (saves data)', qStd: 'Standard 720P', qHd: 'HD 1080P',
+    join: 'Join Call', joining: 'Connecting…', hint: 'Allow camera and microphone access when joining for the first time',
+    noRoom: 'Please enter a room number', noMedia: 'Camera/microphone unavailable, joining in receive-only mode',
+    waiting: 'Waiting for video…', camOff: 'Camera off', me: 'Me', meSuffix: ' (me)',
+    online: n => n + ' online',
+    noMic: 'No microphone found',
+    copied: 'Invite link copied', copyPrompt: 'Copy this link and send it to the other person:',
+    micTitle: 'Microphone', camTitle: 'Camera', leaveTitle: 'Leave call',
+    lbMic: 'Mic', lbCam: 'Camera', lbFlip: 'Flip', lbLeave: 'Leave',
+    flipTitle: 'Flip camera (front/back)', oneCam: 'Only one camera available', camSwitched: 'Camera switched', peerLeft: 'Partner left, returning to lobby', guestName: 'Friend', hostLeft: 'Host left, waiting for return', roomDissolved: 'Host left, room dissolved', hostBack: 'Host returned',
+    lbSub: 'Subtitles', subTitle: 'Live translated subtitles (speak your language, they see translations)',
+    advToggle: 'Advanced (language / quality / devices)',
+    subOn: 'Subtitles on — just speak normally', subOff: 'Subtitles turned off', subNeedMic: 'Microphone required for subtitles', idleHangup: 'No conversation for 1 minute — call ended automatically (tap Join again)',
+    inCall: 'In call',
+    verUpd: 'Page updated — it will reload automatically after the call',
+    defCam: 'Camera', defMic: 'Microphone', guest: 'Guest'
+  },
+  vi: {
+    docTitle: 'Gọi video', appTitle: 'Gọi video',
+    room: 'Phòng', copyLink: 'Sao chép liên kết',
+    stIdle: 'Chưa kết nối', stConnecting: 'Đang kết nối', stConnected: 'Đã kết nối', stClosed: 'Mất tín hiệu', stReconn: 'Mất kết nối — đang kết nối lại…',
+    lobbyTitle: 'Bắt đầu gọi video', lobbySub: 'Nhập số phòng rồi gửi link mời cho người kia là kết nối',
+    nameLabel: 'Biệt danh', namePh: 'Biệt danh của bạn', roomLabel: 'Số phòng', roomPh: 'VD: MEET-123',
+    passLabel: 'Mật khẩu', passPh: 'Nhập mật khẩu', badPass: 'Sai mật khẩu',
+    connectedPoll: 'Đã kết nối (tương thích)', connFail: 'Không kết nối được máy chủ', fullMsg: 'Dịch vụ đã đủ người (dùng riêng), vui lòng thử lại sau',
+    camLabel: 'Camera', micLabel: 'Micro',
+    qualityLabel: 'Chất lượng', qSmooth: 'Mượt (tiết kiệm data)', qStd: 'Tiêu chuẩn 720P', qHd: 'HD 1080P',
+    join: 'Tham gia gọi', joining: 'Đang kết nối…', hint: 'Cho phép trình duyệt truy cập camera và micro khi tham gia lần đầu',
+    noRoom: 'Vui lòng nhập số phòng', noMedia: 'Không truy cập được camera/micro, tham gia ở chế độ chỉ nhận',
+    waiting: 'Đang chờ video…', camOff: 'Đã tắt camera', me: 'Tôi', meSuffix: ' (tôi)',
+    online: n => n + ' người trực tuyến',
+    noMic: 'Không có micro',
+    copied: 'Đã sao chép link mời', copyPrompt: 'Sao chép link này và gửi cho người kia:',
+    micTitle: 'Micro', camTitle: 'Camera', leaveTitle: 'Kết thúc gọi',
+    lbMic: 'Micro', lbCam: 'Camera', lbFlip: 'Đảo', lbLeave: 'Kết thúc',
+    flipTitle: 'Đảo camera (trước/sau)', oneCam: 'Chỉ có một camera', camSwitched: 'Đã đổi camera', peerLeft: 'Đối tác đã rời đi, về phòng chờ', guestName: 'Bạn', hostLeft: 'Chủ phòng đã rời đi, đang chờ quay lại', roomDissolved: 'Chủ phòng đã rời đi, phòng đã giải tán', hostBack: 'Chủ phòng đã quay lại',
+    lbSub: 'Phụ đề', subTitle: 'Phụ đề dịch trực tiếp (nói ngôn ngữ của bạn, người kia xem bản dịch)',
+    advToggle: 'Cài đặt nâng cao (chất lượng / thiết bị)',
+    subOn: 'Đã bật phụ đề — cứ nói bình thường', subOff: 'Đã tắt phụ đề', subNeedMic: 'Cần micro để bật phụ đề', idleHangup: 'Không có trò chuyện 1 phút — cuộc gọi tự kết thúc (chạm Tham gia lại)',
+    inCall: 'Đang gọi',
+    verUpd: 'Trang đã cập nhật — sẽ tự tải lại sau khi kết thúc cuộc gọi',
+    defCam: 'Camera', defMic: 'Micro', guest: 'Khách'
+  }
+};
+// 站点：/video/en = 英文站（默认英文 UI、字幕 zh↔en）；/video/ = 主站（默认印尼语、字幕 zh↔id）
+const EN_SITE = /\/en\/?$/.test(location.pathname);
+// 界面语言：首次默认主站印尼语/英文站越南语（2026-12-07 用户要求，/vn/en 为越南方向站点）；
+// 用户切换后**按设备记住**（localStorage，两站独立键）——朋友手机永远是默认值，国内手机选一次中文后永远中文。
+// 界面语言同时是字幕引擎开关，记住语言=记住路由
+let lang = (function () {
+  const d = EN_SITE ? 'vi' : 'id';
+  let v = ''; try { v = localStorage.getItem('vc-lang-' + (EN_SITE ? 'en' : 'id')) || ''; } catch {}
+  const ok = EN_SITE ? (v === 'zh' || v === 'en' || v === 'vi') : (v === 'zh' || v === 'id'); // 只接受本站合法选项
+  return ok ? v : d;
+})();
+const t = k => I18N[lang][k];
+
+let ws = null, selfId = null, room = '';
+// 会话密钥（2026-12-07 安全加固）：进房时服务端下发，轮询 send/fetch/leave 带 stk、换 NERTC token 带 tk
+let selfStk = '', selfNtk = '';
+let myName = '', myPass = '';
+let transport = null; // {mode:'ws'|'poll', send(obj), close()}
+let peerGoneTimer = null; // 最后一个对端离开后延迟回大厅的定时器（对方重连回来则取消）
+// 自动重连状态：joinedOnce=曾成功进房（区分"首次加入失败回大厅"与"通话中断线重连"）
+let joinedOnce = false, manualLeave = false, reconnTimer = null, reconnN = 0;
+// ---------- NERTC 媒体引擎（网易云信 SFU 中转，替代 P2P+自建 TURN；UI/信令/字幕全部复用） ----------
+// 服务端 joined 带 nertc:{channel} 且本机 SDK 加载成功时启用；本地推流直接注入现有 getUserMedia 轨道
+// （audioSource/videoSource），因此静音、关摄像头、字幕取麦克风音等全部原样生效。
+let nertcClient = null, nertcStream = null, myNuid = 0, nertcMode = false;
+// 按需入会（2026-12-06，计费治理）：SFU 按"在频道人数×分钟"计费，旧版进房即 join——独自等人/对方挂断后页面挂着/切后台，全在烧分钟数。
+// 现在：有对端才 join；最后一个对端离开即 leave；信令断连>60s 即 leave；页面卸载兜底 leave。nertcMode 仍同步置位（addPeer 走 cell-only 分支不受懒加入影响）
+// 2026-12-07 双引擎化：joined 带 nertc=网易 NERTC（默认）或 rtc.engine=volc（火山，env RTC_ENGINE=volc 才下发）；生命周期闸门共用
+let nertcCfg = null, nertcStarting = false, nertcDropTimer = null;
+let volcCfg = null, volcEngine = null, volcMode = false;
+const nuidMap = new Map(); // SFU 数字 uid -> 成员 id
+function nertcActive() { return nertcMode || volcMode; }
+function rtcJoined() { return !!(nertcClient || volcEngine); }
+// 自动退计费 → stopNertc → nertcStream.close() 会连带停掉注入的麦克风/摄像头轨道（SDK 源码 close 停 audio.micTrack）。
+// 重进频道/重推流前必须检测死轨重新采集，否则对方听不到你、字幕采不到音（2026-12-07 修"没声音没字幕"回归）
+async function ensureLiveTracks() {
+  const dead = (t) => !t || t.readyState !== 'live';
+  if (!dead(micTrack) && !(camOn && dead(camTrack))) return;
+  reportError('rtc-reacquire mic=' + (micTrack ? micTrack.readyState : 'null') + ' cam=' + (camTrack ? camTrack.readyState : 'null'));
+  const wasSub = subOn;
+  if (wasSub) stopSubs();
+  try {
+    if (localStream) localStream.getTracks().forEach((t) => { try { t.stop(); } catch {} }); // 先释放（可能已死但仍占用的）设备，iOS 摄像头独占下不停会拿不到新的
+    localStream = await getMedia();
+    updateFlipBtn(); renderLocal();
+  } catch (e) { reportError('rtc-reacquire-fail: ' + ((e && e.message) || e)); }
+  if (wasSub) { try { await toggleSubs(); } catch {} }
+}
+// 翻转专用：NERTC close() 只杀注入麦轨（SDK 源码 close 停 audio.micTrack，videoSource 不停），
+// 相机刚冷启动过绝不能再 getMedia 重开一遍（iOS 相机交接 0.5~1.5s，是翻转慢的大头）→ 单独重采麦。
+// 失败才退回全量 ensureLiveTracks 兜底。字幕采麦依赖 micTrack，前后要停/起重挂。
+async function reacquireMicOnly() {
+  const wasSub = subOn;
+  if (wasSub) stopSubs();
+  try {
+    const micId = $('#micSelect') && $('#micSelect').value ? $('#micSelect').value : undefined;
+    const s = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: micId ? { exact: micId } : undefined, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    const mt = s.getAudioTracks()[0];
+    if (mt) {
+      mt.enabled = micOn;
+      if (localStream) { localStream.getAudioTracks().forEach((t) => { try { t.stop(); } catch {} localStream.removeTrack(t); }); localStream.addTrack(mt); }
+      micTrack = mt;
+    }
+  } catch (e) {
+    reportError('mic-reacquire-fail: ' + ((e && e.message) || e) + ' → 全量重采兜底');
+    if (wasSub) { try { await toggleSubs(); } catch {} } // 先恢复字幕再走全量（其内部会再停再起）
+    await ensureLiveTracks();
+    return;
+  }
+  if (wasSub) { try { await toggleSubs(); } catch {} }
+}
+function maybeStartNertc() {
+  if (nertcStarting || peers.size === 0) return; // 房间里没人才不 join
+  if (volcMode && volcCfg && !volcEngine) {
+    nertcStarting = true;
+    startVolc(volcCfg).catch(() => {}).then(() => { nertcStarting = false; nertcArmIdle(); });
+    return;
+  }
+  if (nertcMode && nertcCfg && !nertcClient) {
+    nertcStarting = true;
+    startNertc(nertcCfg).catch(() => {}).then(() => { nertcStarting = false; nertcArmIdle(); });
+  }
+}
+function nertcSoloLeave() { // 对端全走/信令失联 → 退频道停止计费；保留引擎标志，有人回来 maybeStartNertc 自动重进
+  if (!rtcJoined()) return;
+  reportError('rtc-solo-leave');
+  stopNertc();
+  if (volcCfg) volcMode = true;
+  if (nertcCfg && window.NERTC) nertcMode = true;
+}
+// 计费看门狗：
+// SFU 音频按"在房时长"计费——独自在频道、页面被系统冻结、重连后对方没回来，都会持续烧分钟。
+// 规则：有对端但自己麦克风连续静音 > NERTC_IDLE_MS（默认 5 分钟）→ 退频道；有人说话立刻重进（预卷防丢字）。
+const NERTC_IDLE_MS = 2 * 60000; // 业主 1208：5 分钟太长，改 2 分钟无语音即退频道
+const VOL_VOICE_MIN = 35;         // 音量判"有人说话"阈值（0-100 拟合刻度）；旧值 10 会被环境底噪长期误判为有声→永不超时
+let nertcIdleTimer = null, nertcLastVoice = 0, volPeak = 0; // volPeak：本 tick 内峰值音量（诊断真实底噪用）
+function nertcArmIdle() {
+  clearInterval(nertcIdleTimer); nertcIdleTimer = null;
+  if (!rtcJoined() || peers.size === 0) return; // 独自一人不应在频道里（上面的独走逻辑负责），无需看门
+  nertcLastVoice = Date.now();
+  nertcIdleTimer = setInterval(() => {
+    if (!rtcJoined()) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; return; }
+    if (peers.size === 0) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; nertcSoloLeave(); return; }
+    // 1208 补漏：旧版字幕关闭时直接续命跳过（当时没有语音信号源）→"字幕关+对方在房+屏幕亮"整夜烧分钟
+    //（火山 12-07 深夜账单实锤：两台挂 7.7 小时）。现语音信号=引擎音量检测（双引擎已接线）+ 字幕 VAD + 屏幕触摸，
+    // 三者任一有动静都续命，不再按 subOn 旁路。
+    reportError('idle-tick 静音' + Math.round((Date.now() - nertcLastVoice) / 1000) + 's 峰值音量=' + volPeak + '/' + VOL_VOICE_MIN + ' subOn=' + (typeof subOn !== 'undefined' ? subOn : '?'));
+    volPeak = 0;
+    if (Date.now() - nertcLastVoice > NERTC_IDLE_MS) {
+      reportError('rtc-idle-leave: 静音 ' + Math.round((Date.now() - nertcLastVoice) / 1000) + 's，退频道省计费');
+      stopNertc();
+      if (volcCfg) volcMode = true;
+      if (nertcCfg && window.NERTC) nertcMode = true;
+      clearInterval(nertcIdleTimer); nertcIdleTimer = null;
+    }
+  }, 30000);
+}
+async function startNertc(cfg) {
+  try {
+    // 诊断：抓 SDK 内部日志（走 console）回传服务器，排查"publish 成功但对端无流"
+    // 懒加入后 startNertc 可能多次执行——console 钩子只装一次，防止套娃叠加与重复回传
+    if (window.__nertcHooked) { /* 已装过，跳过 */ } else { window.__nertcHooked = true;
+    try {
+      try { NERTC.logger.setLogLevel(0); } catch {} // DEBUG=0（数字！传 'debug' 字符串会静默零输出）
+      const buf = [];
+      ['log', 'info', 'warn', 'error'].forEach((lv) => {
+        const old = console[lv].bind(console);
+        console[lv] = (...a) => {
+          try {
+            const line = a.map((x) => (typeof x === 'string' ? x : '')).join(' ');
+            if (/publish|join|role|audience|media|error|fail|producer|connect/i.test(line) && !/^\s*$/.test(line)) buf.push((lv[0] === 'l' ? 'I' : lv[0]) + ':' + line.slice(0, 150));
+          } catch {}
+          old(...a);
+        };
+      });
+      setTimeout(() => {
+        const uniq = [...new Set(buf)].filter((l) => /publish|role|audience|producer|fail|error|track|transport|mediasoup|connect|uninit|notr/i.test(l)).slice(0, 14);
+        uniq.forEach((l, i) => setTimeout(() => reportError('nertc-sdlog ' + i + ' ' + l.slice(0, 240)), i * 250));
+      }, 9000);
+    } catch {} }
+    const tj = await (await fetch('api/nertc/token?room=' + encodeURIComponent(room) + '&uid=' + myNuid + '&site=' + SITE + '&tk=' + encodeURIComponent(selfNtk))).json();
+    if (!tj.token) throw new Error('token 接口异常');
+    nertcClient = NERTC.createClient({ appkey: tj.appkey });
+    // 引擎级音量检测（1208 计费补漏）：字幕关闭时静音看门狗也必须有语音信号源，
+    // 否则"字幕关+对方在房+屏幕亮"能整夜烧在房分钟（火山 12-07 深夜账单实锤）
+    try { nertcClient.enableAudioVolumeIndicator(); } catch (e) { reportError('nertc-vol-ind-on: ' + e.message); }
+    nertcClient.on('volume-indicator', (list) => {
+      try {
+        if (!Array.isArray(list)) return;
+        let mx = 0; for (const u of list) { const v = u.volume || 0; if (v > mx) mx = v; }
+        if (mx > volPeak) volPeak = mx;
+        if (mx > VOL_VOICE_MIN) nertcLastVoice = Date.now();
+      } catch {}
+    });
+    nertcClient.on('stream-added', (e) => {
+      const u = e.stream.getId();
+      reportError('nertc-added uid=' + u + ' type=' + typeof u + ' map=' + [...nuidMap.keys()].join('/'));
+      const known = () => nuidMap.get(String(u)) || nuidMap.get(Number(u));
+      if (known()) { try { nertcClient.subscribe(e.stream); } catch (err) { reportError('nertc-sub: ' + err.message); } return; }
+      // uid 不在映射表：要么 peer-joined 信使比媒体事件晚到一瞬（合法，等它），
+      // 要么是对方刷新页面后旧会话没退成频道留下的幽灵流（0753 日志实锤）。
+      // 最多等 3s，映射表还没人就退订，别把幽灵流挂进格子。
+      let tries = 0;
+      const t = setInterval(() => {
+        if (known()) { clearInterval(t); try { nertcClient.subscribe(e.stream); } catch {} }
+        else if (++tries >= 10) { clearInterval(t); try { nertcClient.unsubscribe(e.stream); reportError('nertc-ghost-unsub uid=' + u); } catch {} }
+      }, 300);
+    });
+    nertcClient.on('stream-subscribed', (e) => {
+      const rid = String(e.stream.getId());
+      const id = nuidMap.get(rid) || nuidMap.get(Number(rid));
+      const p = id && peers.get(id);
+      reportError('nertc-subscribed uid=' + rid + ' type=' + e.mediaType + ' -> ' + (p ? 'cell ' + p.name : 'NO-MAP'));
+      if (!p) return;
+      const v = p.cell.querySelector('video');
+      if (v) v.remove(); // 直接移除占位 video：只是 display:none 的话 NERTC 可能复用这个隐藏元素导致"订阅成功但无画面"
+      try {
+        const pr = e.stream.play(p.cell, { audio: true, video: true, screen: false });
+        if (pr && pr.catch) pr.catch((err) => reportError('nertc-play-p: ' + (err && err.message)));
+      } catch (err) { reportError('nertc-play: ' + err.message); }
+      // NERTC 首帧后按包装层尺寸反复重排 video——不要动 video 本身（会互相打架），
+      // 而是把 video 的包装 div 撑满格子，让 NERTC 自己的布局算出全屏
+      const fixVids = () => {
+        p.cell.querySelectorAll('video').forEach((vv) => {
+          let w = vv.parentElement;
+          while (w && w !== p.cell) {
+            w.style.setProperty('position', 'absolute', 'important');
+            w.style.setProperty('left', '0', 'important');
+            w.style.setProperty('top', '0', 'important');
+            w.style.setProperty('width', '100%', 'important');
+            w.style.setProperty('height', '100%', 'important');
+            w = w.parentElement;
+          }
+          vv.muted = false; vv.playsInline = true;
+          if (vv.paused) vv.play().catch(() => {});
+        });
+      };
+      setTimeout(fixVids, 300);
+      // 兜底（2026-12-07 修"翻转后画面全黑"；0708 二次修：上一版 forEach 括号错位，
+      // setTimeout 实际 0ms 执行、ms 被 forEach 吞掉——play() 刚同步建的元素还在，检查必然空转，
+      // 随后 NERTC 把没出帧的元素清掉，黑屏无人接管。现改为真延迟 + "有元素但没活 track 也算死"）
+      if (e.mediaType === 'video') [150, 450, 1200].forEach((ms) => setTimeout(() => {
+        try {
+          if (!peers.get(id)) return; // 格子已回收
+          const isLive = (vv) => { const s = vv.srcObject; return !!(s && s.getVideoTracks && s.getVideoTracks().some((t) => t.readyState === 'live')); };
+          const vids = [...p.cell.querySelectorAll('video')];
+          if (vids.some(isLive)) return;
+          if (vids.length) vids.forEach((vv) => vv.remove()); // NERTC 留下的死元素（无 srcObject/轨已停）清掉
+          const vt = e.stream.getVideoTrack && e.stream.getVideoTrack();
+          if (!vt || vt.readyState !== 'live') { reportError('nertc-nofallback uid=' + rid + ' noVT@' + ms); return; }
+          const tracks = [vt];
+          try { const at = e.stream.getAudioTrack && e.stream.getAudioTrack(); if (at) tracks.push(at); } catch {}
+          const v = document.createElement('video');
+          v.autoplay = true; v.playsInline = true;
+          v.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover';
+          v.srcObject = new MediaStream(tracks);
+          p.cell.appendChild(v);
+          v.play().catch(() => {});
+          reportError('nertc-manual-attach uid=' + rid + ' ok@' + ms);
+        } catch (err) { reportError('nertc-manual-attach: ' + err.message); }
+      }, ms));
+      setTimeout(() => {
+        try {
+          fixVids();
+          const vs = [...p.cell.querySelectorAll('video')];
+          const ph = p.cell.querySelector('.placeholder');
+          reportError('nertc-dom cell=' + p.name + ' videos=' + vs.length +
+            ' [' + vs.map((vv) => vv.clientWidth + 'x' + vv.clientHeight + ' f:' + vv.videoWidth + 'x' + vv.videoHeight + ' p:' + (vv.paused ? 'P' : '▶') + ' rs:' + vv.readyState + ' so:' + (vv.srcObject ? (vv.srcObject.getVideoTracks()[0] ? vv.srcObject.getVideoTracks()[0].readyState : 'noVT') : 'null')).join(' | ') + ']' +
+            ' ph=' + (ph ? getComputedStyle(ph).display : '-') + ' cellVis=' + (p.cell.offsetParent !== null));
+        } catch (e) { reportError('nertc-dom-err ' + e.message); }
+      }, 1600);
+      const dot = p.cell.querySelector('.tag .dot');
+      if (dot) dot.className = 'dot ok';
+      setPlaceholder(p.cell, false);
+    });
+    nertcClient.on('stream-removed', (e) => { const id = nuidMap.get(String(e.stream && e.stream.getId())); if (id && peers.get(id)) setPlaceholder(peers.get(id).cell, true); });
+    nertcClient.on('connection-state-change', (prev, cur) => { if (cur && (cur.curState === 'ERROR' || cur.curState === 'DISCONNECTED') && joinedOnce && !manualLeave) reportError('nertc-conn: ' + JSON.stringify(cur)); });
+    await nertcClient.join({ channelName: cfg.channel, uid: myNuid, token: tj.token });
+    // 注入我们已采集的轨道（避免释放后 NERTC 二次抢摄像头——iOS 会拿到 live 但不出帧的轨道）。
+    // 关键三件套（5.8.35 实测）：createStream 必须带 client+uid，且必须 await init()，否则流一直 UNINIT
+    try { await mediaReady; } catch {}
+    await ensureLiveTracks(); // 自动退计费重进时轨道可能已被 close() 停掉
+    for (const p of peers.values()) if (p.nuid) nuidMap.set(String(p.nuid), p.id); // stopNertc 清了映射，重进前按在册对端重建（否则 stream-subscribed NO-MAP 无画面）
+    nertcStream = NERTC.createStream({
+      audio: !!micTrack, video: !!camTrack,
+      audioSource: micTrack || undefined, videoSource: camTrack || undefined,
+      client: nertcClient, uid: myNuid
+    });
+    await nertcStream.init();
+    let ia = null, iv = null;
+    try { ia = nertcStream.getAudioTrack ? nertcStream.getAudioTrack() : null; iv = nertcStream.getVideoTrack ? nertcStream.getVideoTrack() : null; } catch {}
+    reportError('nertc-init a=' + (ia ? ia.readyState : 'null') + ' v=' + (iv ? iv.readyState : 'null'));
+    await nertcClient.publish(nertcStream);
+    reportError('nertc-live channel=' + cfg.channel + ' uid=' + myNuid + ' cam=' + !!camTrack + ' mic=' + !!micTrack);
+  } catch (e) {
+    nertcClient = null; nertcStream = null; nertcMode = false;
+    reportError('nertc: ' + (e.message || JSON.stringify(e)));
+    toastMsg('音视频中转连接失败，请挂断后重试', true);
+  }
+}
+function stopNertc() {
+  try { nertcStream && nertcStream.close && nertcStream.close(); } catch {}
+  try { nertcClient && nertcClient.leave(); } catch {}
+  try { nertcClient && nertcClient.destroy(); } catch {}
+  nertcClient = null; nertcStream = null; nuidMap.clear(); nertcMode = false;
+  clearInterval(nertcIdleTimer); nertcIdleTimer = null; // 退出即停看门狗
+  try { if (volcEngine) { volcEngine.stopAudioCapture(); volcEngine.stopVideoCapture(); } } catch {}
+  try { volcEngine && volcEngine.leaveRoom(); } catch {}
+  try { volcEngine && VERTC.destroyEngine(volcEngine); } catch {}
+  volcEngine = null; volcMode = false;
+}
+// ---------- 火山引擎 RTC（2026-12-07 准备，joined 带 rtc.engine=volc 才启用；默认线上仍是 NERTC） ----------
+// 与 NERTC 的关键差异：Web SDK 不支持注入外部轨道（startVideoCapture 只收 deviceId），
+// 所以 volc 模式 = 释放自有采集 → Volc 内部采集（指定大厅选过的设备）→ getLocalStreamTrack 把轨道接回
+// 本地预览/静音按钮/字幕采麦。UI、信令、字幕、历史、计费闸门全部复用，零改动。
+let volcSdkPromise = null;
+function loadVolcSdk() {
+  if (window.VERTC) return Promise.resolve();
+  if (!volcSdkPromise) volcSdkPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = (EN_SITE ? '/vn/volc/' : '/video/volc/') + 'volc-rtc.min.js';
+    s.onload = () => resolve(); s.onerror = () => reject(new Error('volc sdk 加载失败'));
+    document.head.appendChild(s);
+  });
+  return volcSdkPromise;
+}
+async function startVolc(cfg) {
+  try {
+    await loadVolcSdk();
+    const tj = await (await fetch('api/volc/token?room=' + encodeURIComponent(room) + '&site=' + SITE + '&tk=' + encodeURIComponent(selfNtk))).json();
+    if (!tj.token) throw new Error('volc token 接口异常: ' + JSON.stringify(tj));
+    // 释放自有采集，避免与 Volc 内部采集抢摄像头（iOS 独占）
+    try { await mediaReady; } catch {}
+    if (localStream) { localStream.getTracks().forEach((tr) => { try { tr.stop(); } catch {} }); }
+    volcEngine = VERTC.createEngine(tj.appId);
+    volcEngine.on('onUserPublishStream', async (e) => {
+      const id = nuidMap.get(String(e.userId));
+      const p = id && peers.get(id);
+      reportError('volc-pub uid=' + e.userId + ' -> ' + (p ? 'cell ' + p.name : 'NO-MAP'));
+      if (!p) return;
+      // 签名以 SDK 源码为准：getRemoteStreamTrack(userId, streamIndex=0 主流, 'video'|'audio')——文档写的 (userId, MediaType) 是错的
+      const attach = async () => {
+        try {
+          const vt = await volcEngine.getRemoteStreamTrack(e.userId, 0, 'video');
+          const at = await volcEngine.getRemoteStreamTrack(e.userId, 0, 'audio');
+          const tracks = [vt, at].filter(Boolean);
+          if (!tracks.length) return false;
+          let v = p.cell.querySelector('video');
+          if (!v) { v = document.createElement('video'); v.autoplay = true; v.playsInline = true; v.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover'; p.cell.appendChild(v); }
+          v.srcObject = new MediaStream(tracks);
+          v.play().catch(() => {});
+          setPlaceholder(p.cell, false);
+          const dot = p.cell.querySelector('.tag .dot'); if (dot) dot.className = 'dot ok';
+          reportError('volc-attach uid=' + e.userId + ' v=' + !!vt + ' a=' + !!at);
+          return !!vt;
+        } catch (err) { reportError('volc-attach-err: ' + err.message); return false; }
+      };
+      const ok = await attach();
+      if (!ok) [400, 1200, 2500].forEach((ms) => setTimeout(() => { if (peers.get(id)) attach().catch(() => {}); }, ms)); // 推流事件早于轨道就绪，重试兜底
+    });
+    volcEngine.on('onUserUnpublishStream', (e) => { const id = nuidMap.get(String(e.userId)); const p = id && peers.get(id); if (p) setPlaceholder(p.cell, true); });
+    volcEngine.on('onUserLeave', (e) => { const id = nuidMap.get(String(e.userId)); if (id) removePeer(id); });
+    volcEngine.on('onError', (e) => reportError('volc-err: ' + JSON.stringify(e).slice(0, 200)));
+    for (const p of peers.values()) if (p.nuid) nuidMap.set(String(p.nuid), p.id); // 重进场景 nuidMap 已被清空，按在册对端重建（否则远端流 NO-MAP）
+    await volcEngine.joinRoom(tj.token, tj.room, { userId: tj.uid }, { isAutoPublish: false, isAutoSubscribeAudio: true, isAutoSubscribeVideo: true });
+    // 引擎级音量检测（1208 计费补漏，与 NERTC 对称）：字幕关闭时静音看门狗也要有语音信号源
+    try { volcEngine.setAudioVolumeIndicationInterval(500); } catch (e) { reportError('volc-vol-ind-on: ' + e.message); }
+    volcEngine.on('onAudioVolumeIndication', (e) => {
+      try {
+        if (!e || !Array.isArray(e.speakers)) return;
+        let mx = 0; for (const s of e.speakers) { const v = s.volume || 0; if (v > mx) mx = v; }
+        if (mx > volPeak) volPeak = mx;
+        if (mx > VOL_VOICE_MIN) nertcLastVoice = Date.now();
+      } catch {}
+    });
+    // Volc 内部采集（沿用大厅选过的设备 id；无选择时传 undefined 用默认）
+    const micId = $('#micSelect') && $('#micSelect').value ? $('#micSelect').value : undefined;
+    const camId = $('#camSelect') && $('#camSelect').value ? $('#camSelect').value : undefined;
+    await volcEngine.startAudioCapture(micId);
+    try { await volcEngine.startVideoCapture(camId); } catch (ve) { reportError('volc-cam: ' + ve.message); }
+    // 把 SDK 轨道接回：本地预览 / 静音关摄按钮 / 字幕采麦（getLocalStreamTrack 第一参是 StreamIndex，主流=0）
+    micTrack = await volcEngine.getLocalStreamTrack(0, 'audio') || micTrack;
+    camTrack = await volcEngine.getLocalStreamTrack(0, 'video') || camTrack;
+    if (micTrack) micTrack.enabled = micOn;
+    if (camTrack) { camTrack.enabled = camOn; camTrack.contentHint = 'motion'; }
+    localStream = new MediaStream([micTrack, camTrack].filter(Boolean));
+    renderLocal();
+    if (subOn && subCtx) { try { subSrc.disconnect(); } catch {} try { subSrc = subCtx.createMediaStreamSource(new MediaStream([micTrack])); const g = subCtx.createGain(); g.gain.value = 0; subSrc.connect(subNode); subNode.connect(g); g.connect(subCtx.destination); } catch (e) { reportError('volc-sub-rewire: ' + e.message); } }
+    await volcEngine.publishStream(VERTC.MediaType ? VERTC.MediaType.AUDIO_AND_VIDEO : 'audio_and_video');
+    volcMode = true;
+    reportError('volc-live room=' + tj.room + ' uid=' + tj.uid + ' cam=' + !!camTrack + ' mic=' + !!micTrack);
+  } catch (e) {
+    volcEngine = null; volcMode = false;
+    reportError('volc: ' + ((e && e.message) || JSON.stringify(e)));
+    toastMsg('音视频中转连接失败，请挂断后重试', true);
+  }
+}
+let localStream = null, camTrack = null, micTrack = null;
+let micOn = true, camOn = true;
+let lastStatus = { cls: '', key: 'stIdle' };
+const peers = new Map(); // id -> { id, name, cell, nuid }（媒体只走 SFU，无 pc）
+
+function toastMsg(msg, err) {
+  toast.textContent = msg;
+  toast.className = 'show' + (err ? ' err' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => toast.className = '', 2600);
+}
+function setStatus(cls, key) {
+  lastStatus = { cls, key };
+  $('#statusDot').className = 'dot ' + cls;
+  $('#statusText').textContent = t(key);
+  const cd = $('#callDot'); if (cd) cd.className = 'dot ' + cls;
+  const ct = $('#callStatus .st'); if (ct) ct.textContent = t(key);
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// 客户端错误上报（远程定位手机端问题）
+function reportError(msg) {
+  try {
+    const ua = /iPhone|iPad/.test(navigator.userAgent) ? 'iOS' : /Android/.test(navigator.userAgent) ? 'Android' : 'Web';
+    fetch('api/log', { method: 'POST', body: JSON.stringify({ msg: String(msg), ua: ua + (selfId ? '/' + selfId : '') }) }).catch(() => {});
+  } catch {}
+}
+window.addEventListener('error', e => reportError('onerror: ' + e.message + ' @' + (e.lineno || '?')));
+window.addEventListener('unhandledrejection', e => reportError('reject: ' + String((e.reason && e.reason.message) || e.reason)));
+
+function setLang(l) {
+  lang = l;
+  try { localStorage.setItem('vc-lang-' + (EN_SITE ? 'en' : 'id'), l); } catch {} // 记住本设备选择（2026-12-06：此前刻意不记忆，导致国内用户每次都要重选中文）
+  applyLang();
+}
+function applyLang() {
+  const L = I18N[lang];
+  document.documentElement.lang = lang === 'id' ? 'id' : lang === 'en' ? 'en' : lang === 'vi' ? 'vi' : 'zh-CN';
+  document.title = L.docTitle;
+  $('#langSelect').value = lang;
+  document.querySelectorAll('[data-i18n]').forEach(el => el.textContent = L[el.dataset.i18n]);
+  document.querySelectorAll('[data-i18n-ph]').forEach(el => el.placeholder = L[el.dataset.i18nPh]);
+  document.querySelectorAll('[data-i18n-title]').forEach(el => el.title = L[el.dataset.i18nTitle]);
+  setStatus(lastStatus.cls, lastStatus.key);
+  updateCount();
+  const lh = $('#langHint'); if (lh) lh.textContent = LANG_HINT[lang] || LANG_HINT.zh;
+  // 刷新已存在的画面格子
+  document.querySelectorAll('.cell').forEach(cell => {
+    const local = cell.dataset.id === 'local';
+    const phSpan = cell.querySelector('.placeholder span');
+    if (phSpan) phSpan.textContent = local ? L.camOff : L.waiting;
+    const tag = cell.querySelector('.tag');
+    if (tag) {
+      const dot = tag.querySelector('.dot');
+      const dotCls = dot ? dot.className : 'dot';
+      tag.innerHTML = '<span class="' + dotCls + '"></span>' + esc(cell.dataset.name || '') + (local ? L.meSuffix : '');
+    }
+  });
+  loadDevices();
+}
+
+// 邀请链接 ?room=XXX 自动填入；?invite=短时令牌免密进房；?name= 预填昵称；密码记住上次
+const params = new URLSearchParams(location.search);
+if (params.get('room')) $('#roomInput').value = params.get('room').trim().toUpperCase();
+if (params.get('name')) $('#nameInput').value = params.get('name').slice(0, 24);
+let inviteToken = params.get('invite') || ''; // 有令牌则进房免密（1 小时失效，后端校验）
+const savedPass = localStorage.getItem('vc-pass');
+if (savedPass) $('#passInput').value = savedPass;
+
+// ---------- 设备列表 ----------
+async function loadDevices() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    fillSel('camSelect', devs.filter(d => d.kind === 'videoinput'), t('defCam'));
+    fillSel('micSelect', devs.filter(d => d.kind === 'audioinput'), t('defMic'));
+  } catch {}
+}
+function fillSel(id, list, def) {
+  const sel = $('#' + id), val = sel.value;
+  sel.innerHTML = '';
+  list.forEach((d, i) => {
+    const o = document.createElement('option');
+    o.value = d.deviceId;
+    o.textContent = d.label || def + ' ' + (i + 1);
+    sel.appendChild(o);
+  });
+  if (val) sel.value = val;
+}
+
+// ---------- 加入 ----------
+// 画质档位：分辨率 + 编码码率上限（kbps）。WebRTC 默认上限保守，必须显式抬高
+const QUALITY = { '480': { w: 854, h: 480, kbps: 900 }, '720': { w: 1280, h: 720, kbps: 1800 }, '1080': { w: 1920, h: 1080, kbps: 3500 } };
+function curQuality() { return QUALITY[$('#qualitySelect').value] || QUALITY['720']; }
+
+async function getMedia() {
+  const camId = $('#camSelect').value || undefined;
+  const micId = $('#micSelect').value || undefined;
+  const q = curQuality();
+  const s = await navigator.mediaDevices.getUserMedia({
+    video: { deviceId: camId ? { exact: camId } : undefined, width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: 30 } },
+    audio: { deviceId: micId ? { exact: micId } : undefined, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+  });
+  camTrack = s.getVideoTracks()[0] || null;
+  micTrack = s.getAudioTracks()[0] || null;
+  if (camTrack) { camTrack.enabled = camOn; camTrack.contentHint = 'motion'; }
+  if (micTrack) micTrack.enabled = micOn;
+  return s;
+}
+
+// 页面语言=说话语言（唯一开关）：主站选印尼语→讯飞印尼语引擎；选中文→中英引擎
+const myLang = () => lang;
+// 大厅提示：主站界面语言决定字幕引擎；英文站中英自动互译
+const LANG_HINT = EN_SITE
+  ? { zh: '🌐 自动互译：说中文→译成对方选的语言（英/越）；说英文或越南语→译成中文（界面语言随意切换）', en: '🌐 Auto subtitles: speak Chinese → partner\'s language (EN/VI); speak English or Vietnamese → Chinese (UI language is up to you)', vi: '🌐 Phụ đề tự động: nói tiếng Trung → ngôn ngữ người kia chọn (Anh/Việt); nói tiếng Anh hoặc tiếng Việt → tiếng Trung' }
+  : { zh: '🌐 界面语言就是你的说话语言：说中文选「中文」，说印尼语选「Bahasa Indonesia」（右上角切换）', id: '🌐 Bahasa antarmuka = bahasa bicara Anda: pilih 中文 untuk Mandarin, pilih Bahasa Indonesia untuk bahasa Indonesia (menu di kanan atas)' };
+// 译文目标语言：英文站 zh↔en，主站 zh↔id（服务端按 dst 翻译，不再猜）
+// 译文目标语言（英文站）：中文说话人由服务端按房间内对方所选的 en/vi 判定；这里只是兜底声明
+const myDst = () => EN_SITE ? (myLang() === 'zh' ? 'en' : 'zh') : (myLang() === 'id' ? 'zh' : 'id');
+// 房间命名空间：两站同名房间互不相通（服务端 roomKey）
+const SITE = EN_SITE ? 'en' : 'id';
+// 临时测试入口（2026-12-07 业主要求"测试完全按正式界面"）：URL 带 ?rtc=volc 即整个正式应用跑火山媒体引擎；
+// 双方都要带此参数（不同 URL = 不同 SFU，媒体不通）；不带 = 照旧 NERTC，普通用户无感知
+const RTC_PREF = (new URLSearchParams(location.search).get('rtc') || '') === 'volc' ? 'volc' : '';
+// 浏览器指纹：本机 localStorage 持久 ID，服务端"同名去重"必须昵称+指纹同时命中才判定同一人（防两台设备撞名互踢）
+const DEVFP = (() => {
+  try {
+    let v = localStorage.getItem('vc-fp');
+    if (!v) { v = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10); localStorage.setItem('vc-fp', v); }
+    return v;
+  } catch { return ''; }
+})();
+
+async function join() {
+  room = $('#roomInput').value.trim().toUpperCase();
+  myName = $('#nameInput').value.trim() || t('guest');
+  myPass = $('#passInput').value;
+  if (!room) { toastMsg(t('noRoom'), true); return; }
+  manualLeave = false; joinedOnce = false; reconnN = 0; histFromServer = false; selfMain = false; // 新一轮通话，重连状态复位；主画面默认对方大窗
+  $('#joinBtn').disabled = true;
+  $('#joinBtn').textContent = t('joining');
+  // 乐观切屏 + 三路并行（旧版点完要干等 1~3s：信令 RTT、TURN RTT、摄像头启动串行，手机 getMedia 常要 1s+）
+  document.body.classList.add('incall');
+  setTimeout(resetZoom, 300); // 输入框失焦后若仍被 iOS 放大则复位
+  $('#lobby').style.display = 'none';
+  $('#stage').style.display = 'block';
+  $('#roomName2').textContent = room;
+  setStatus('warn', 'stConnecting');
+  mediaReady = getMedia().then(
+    (s) => { localStream = s; loadDevices(); return s; },
+    (e) => { reportError('getMedia: ' + e.name + ' ' + e.message); localStream = new MediaStream(); toastMsg(t('noMedia'), true); return localStream; }
+  ).then((s) => { updateFlipBtn(); renderLocal(); return s; });
+  connectWs();
+}
+
+let mediaReady = null;
+
+function joinFail(err) {
+  if (err === 'badpass') toastMsg(t('badPass'), true);
+  else if (err === 'full') toastMsg(t('fullMsg'), true);
+  else if (err === 'conn') toastMsg(t('connFail'), true);
+  if (ws) { ws.onclose = null; try { ws.close(); } catch {} ws = null; }
+  transport = null;
+  // 通话进行中断线（已进过房）：不回大厅，静默走自动重连；密码错误/服务已满必须回大厅（重连也没用）
+  if (joinedOnce && err !== 'badpass' && err !== 'full') { scheduleReconn(); return; }
+  joinedOnce = false;
+  // 回退乐观切屏：关摄像头、清画面、回大厅
+  if (localStream) { localStream.getTracks().forEach((tr) => tr.stop()); localStream = null; }
+  camTrack = null; micTrack = null;
+  grid.innerHTML = '';
+  stopCallTimer();
+  document.body.classList.remove('incall');
+  $('#stage').style.display = 'none';
+  $('#lobby').style.display = 'flex';
+  $('#joinBtn').textContent = t('join');
+  $('#joinBtn').disabled = false;
+  setStatus('', 'stIdle');
+}
+
+// 优先 WebSocket；握手失败（iCloud 私密中继/代理剥离 Upgrade 头等）自动切长轮询
+function connectWs() {
+  // 支持部署在子路径（如 /video/）：ws 地址跟随页面所在目录
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const base = new URL('.', location.href).pathname;
+  const w = new WebSocket(proto + '://' + location.host + base);
+  ws = w;
+  let settled = false;
+  const guard = setTimeout(() => {
+    if (!settled) { settled = true; try { w.close(); } catch {} startPoll(); }
+  }, 5000);
+  w.onopen = () => { setStatus('warn', 'stConnecting'); w.send(JSON.stringify({ type: 'auth', password: myPass })); };
+  w.onmessage = e => {
+    let x; try { x = JSON.parse(e.data); } catch { return; }
+    if (x.type === 'auth-ok') {
+      settled = true; clearTimeout(guard);
+      transport = { mode: 'ws', send: (o) => { if (w.readyState === 1) w.send(JSON.stringify(o)); }, close: () => w.close() };
+      w.onclose = () => { if (transport && transport.mode === 'ws') { transport = null; setStatus('err', 'stClosed'); scheduleReconn(); } };
+      enterRoom();
+      return;
+    }
+    if (x.type === 'auth-fail') { settled = true; clearTimeout(guard); joinFail(x.error === 'full' ? 'full' : 'badpass'); return; }
+    handleSignal(x);
+  };
+  w.onclose = () => {
+    if (settled) return;
+    settled = true; clearTimeout(guard);
+    startPoll(); // 握手没成功 → 轮询兜底
+  };
+  w.onerror = () => {};
+}
+
+// ---------- 通话中自动重连（指数退避；复用 connectWs→startPoll 降级链；无需手动退出重进） ----------
+function scheduleReconn(now) {
+  if (manualLeave || !joinedOnce || reconnTimer) return;
+  if (!now) {
+    reconnN++;
+    const delay = Math.min(10000, 1200 * 2 ** (reconnN - 1));
+    reconnTimer = setTimeout(doReconn, delay);
+  } else {
+    reconnN = 1;
+    reconnTimer = setTimeout(doReconn, 300);
+  }
+  setStatus('err', 'stReconn');
+  const st = $('#statusText'); if (st) st.textContent = t('stReconn') + ' (' + reconnN + ')';
+  // 信令断了还在 NERTC 频道里干等 >60s → 先退频道（重连成功后 addPeer 会自动再入会）
+  if (rtcJoined() && !nertcDropTimer) nertcDropTimer = setTimeout(() => {
+    nertcDropTimer = null;
+    if (rtcJoined()) { reportError('rtc-drop: signaling down >60s'); nertcSoloLeave(); }
+  }, 60000);
+}
+function doReconn() {
+  reconnTimer = null;
+  if (manualLeave || !joinedOnce) return;
+  // 重连前**必须退 NERTC 频道**（2026-12-07 计费修复）：旧版只清 peers 不退频道，重连后对方没回来
+  // 客户端就永远挂在频道里按"在房时长"计费——这是账单异常的主因之一
+  if (rtcJoined()) { reportError('rtc-reconn-leave'); stopNertc(); if (volcCfg) volcMode = true; if (nertcCfg && window.NERTC) nertcMode = true; }
+  // 清掉旧连接与所有 peer 格子（重进房后按新 joined/peer-joined 重建）
+  if (ws) { ws.onclose = null; ws.onmessage = null; try { ws.close(); } catch {} ws = null; }
+  transport = null;
+  for (const p of peers.values()) p.cell.remove();
+  peers.clear();
+  selfId = null;
+  updateCount();
+  connectWs(); // 重连后 auth-ok → enterRoom → join，'joined' 里复位退避计数
+}
+// 手机切后台回前台 / 网络恢复：连接已死则立即重连，不等退避
+// 另（计费）：切后台 > 2 分钟 → 主动退 NERTC 频道。iOS 会冻结页面 JS（计时器/心跳都停），但浏览器网络栈
+// 仍自动回 WS pong，服务端以为人还在、对方也保持频道 → 两边一起烧分钟。回前台有对端则自动重进。
+let bgTimer = null;
+// 把自己的前后台状态广播给对方（驱动对端"没人看就暂停识别"的计费优化）；逐 peer 发（服务端 relay 按 to 投递）
+function sendVis() { if (!joinedOnce || manualLeave || !transport) return; const h = document.visibilityState === 'hidden'; for (const p of peers.values()) sendSignal({ type: 'vis', to: p.id, hidden: h }); }
+document.addEventListener('visibilitychange', () => {
+  sendVis();
+  if (document.visibilityState === 'hidden') {
+    if (rtcJoined() && !bgTimer) bgTimer = setTimeout(() => {
+      bgTimer = null;
+      if (document.visibilityState === 'hidden' && rtcJoined()) { reportError('rtc-bg-leave: 后台超时退频道'); nertcSoloLeave(); }
+    }, 120000);
+  } else {
+    if (bgTimer) { clearTimeout(bgTimer); bgTimer = null; }
+    if (joinedOnce && !manualLeave && (!transport || (ws && ws.readyState !== 1))) scheduleReconn(true);
+    else if (nertcActive() && !rtcJoined() && peers.size > 0) maybeStartNertc(); // 回前台且有人在：自动回频道
+  }
+});
+window.addEventListener('online', () => { if (joinedOnce && !manualLeave && (!transport || (ws && ws.readyState !== 1))) scheduleReconn(true); });
+// 页面被关/被杀兜底：显式退 NERTC 频道（浏览器杀进程不一定来得及断 WS，别让频道分钟数悬着计费）
+// 用 leave+destroy 彻底释放（只 leave 的话 bfcache 恢复后 SDK 内部状态错乱，可能残留一个幽灵会话继续计费）
+window.addEventListener('pagehide', () => { if (nertcClient) { try { nertcClient.leave(); } catch {} try { nertcClient.destroy(); } catch {} } if (volcEngine) { try { volcEngine.leaveRoom(); } catch {} } });
+
+async function startPoll() {
+  setStatus('warn', 'stConnecting');
+  let j;
+  try {
+    const r = await fetch('api/poll?action=join', { method: 'POST', body: JSON.stringify({ room, name: myName, password: myPass, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken }) });
+    j = await r.json();
+  } catch { joinFail('conn'); return; }
+  if (!j.ok) { joinFail(j.error === 'badpass' ? 'badpass' : j.error === 'full' ? 'full' : 'conn'); return; }
+  selfId = j.clientId;
+  selfStk = j.stk || ''; selfNtk = j.ntk || '';
+  talkLoadHist(j.hist); // 云端历史优先（在 enterRoom 的本地兜底之前置位）
+  ws = null;
+  myNuid = j.nuid || 0;
+  for (const p of j.peers) if (p.nuid) nuidMap.set(String(p.nuid), p.id);
+  if (j.nertc && window.NERTC && !nertcMode) { nertcMode = true; nertcCfg = j.nertc; } // 懒加入：等 addPeer 触发（轮询模式下已有对端会经 peer-joined 消息补上）
+  if (j.rtc && j.rtc.engine === 'volc' && !volcCfg) { volcMode = true; volcCfg = j.rtc; } // 火山引擎（RTC_ENGINE=volc 时服务端下发 rtc 字段）
+  if (nertcDropTimer) { clearTimeout(nertcDropTimer); nertcDropTimer = null; }
+  // 轮询发送队列：失败保序重试（1.2s 退避）；asr 音频积压>30 丢最旧保实时；信令(offer/answer/ice)绝不丢
+  const pollQ = []; let pollBusy = false;
+  const pump = () => {
+    if (pollBusy || !pollQ.length || !selfId || !transport) return;
+    pollBusy = true;
+    const item = pollQ[0];
+    fetch('api/poll?action=send', { method: 'POST', body: JSON.stringify({ room, from: selfId, to: item.to, data: item, site: SITE, stk: selfStk }) })
+      .then((r) => { if (!r.ok) throw new Error('http'); pollQ.shift(); pollBusy = false; if (pollQ.length) pump(); })
+      .catch(() => { pollBusy = false; setTimeout(pump, 1200); });
+  };
+  transport = {
+    mode: 'poll',
+    send: (o) => {
+      if (o.type === 'asr') {
+        let asrN = 0; for (const x of pollQ) if (x.type === 'asr') asrN++;
+        if (asrN > 30) { const i = pollQ.findIndex((x) => x.type === 'asr'); if (i >= 0) pollQ.splice(i, 1); }
+      } else if (pollQ.length > 80) return;
+      pollQ.push(o); pump();
+    },
+    close: () => { transport = null; fetch('api/poll?action=leave', { method: 'POST', body: JSON.stringify({ room, from: selfId, site: SITE, stk: selfStk }) }).catch(() => {}); }
+  };
+  await enterRoom(j.peers);
+  setStatus('ok', 'connectedPoll');
+  pollLoop();
+}
+
+async function pollLoop() {
+  while (transport && transport.mode === 'poll' && selfId) {
+    try {
+      const r = await fetch('api/poll?action=fetch&room=' + encodeURIComponent(room) + '&me=' + selfId + '&site=' + SITE + '&stk=' + encodeURIComponent(selfStk), { cache: 'no-store' });
+      const j = await r.json();
+      if (!j.ok) break; // 服务端重启/成员被踢 → 走自动重连
+      for (const m of j.msgs) handleSignal(m);
+    } catch {
+      setStatus('warn', 'stConnecting');
+      await new Promise(rr => setTimeout(rr, 2000));
+      if (transport && transport.mode === 'poll') setStatus('ok', 'connectedPoll');
+    }
+  }
+  if (transport && transport.mode === 'poll') { transport = null; scheduleReconn(); }
+}
+
+// 鉴权通过后：等并行任务就绪（join 时已发起）、加入房间。existingPeers 仅轮询模式传入
+async function enterRoom(existingPeers) {
+  localStorage.setItem('vc-pass', myPass);
+  await mediaReady; // 摄像头/麦克风——通常早已就绪；慢的时候也只影响"对方看到你的画面"，不阻塞界面
+  if (transport.mode === 'ws') sendSignal({ type: 'join', room, name: myName, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken });
+  if (!callTimer) startCallTimer(); // 重连时不重置通话计时
+  updateCount();
+  talkRestore(); // 恢复本设备在此房间的历史对话（localStorage，按设备指纹+站点+房间隔离）
+  if (existingPeers) for (const p of existingPeers) addPeer(p.id, p.name, p.nuid);
+  if (micTrack && !subOn) toggleSubs().catch(() => {}); // 进房默认开启实时翻译字幕；本通手动关过则保持关
+  startIdleWatch(); // 空闲 1 分钟自动挂断看门（计费治理）
+  startActBeat(); // app 级心跳（③：JS 冻结即停发，服务端据此判定僵尸并 REST 踢出停计费）
+}
+// app 级活跃心跳：每 20s 一条 {type:'act'}。与 WS ping/pong 不同——pong 由浏览器网络栈自动回（冻结也在回），
+// 而 act 必须 JS 跑才发得出。服务端见 act 超时=页面被系统冻结/僵尸 → 调火山 KickUser 强制移出房间停止计费。
+let actBeat = null;
+function startActBeat() { clearInterval(actBeat); actBeat = setInterval(() => { if (joinedOnce && !manualLeave && transport) { try { transport.send({ type: 'act' }); } catch {} } }, 20000); }
+
+function sendSignal(m) { if (transport) transport.send(m); }
+
+// ---------- 信令处理 ----------
+async function handleSignal(msg) {
+  switch (msg.type) {
+    case 'auth-ok':
+      enterRoom();
+      break;
+    case 'auth-fail':
+      toastMsg(msg.error === 'full' ? t('fullMsg') : t('badPass'), true);
+      if (ws) { ws.onclose = null; ws.close(); ws = null; }
+      $('#joinBtn').disabled = false;
+      setStatus('', 'stIdle');
+      break;
+    case 'force-leave': // 服务端判定本端为冻结僵尸并已 REST 踢出房间 → 本地同步挂断回大厅（解冻后兜底清理）
+      reportError('force-leave: 服务端踢出（心跳超时）');
+      toastMsg(t('idleHangup'), true);
+      leave();
+      break;
+    case 'joined': {
+      selfId = msg.clientId;
+      selfStk = msg.stk || ''; selfNtk = msg.ntk || '';
+      talkLoadHist(msg.hist); // 云端历史（ws 路径 joined 晚于 enterRoom，直接覆盖渲染）
+      joinedOnce = true; reconnN = 0; // 重连成功，退避归零
+      myNuid = msg.nuid || 0;
+      for (const p of msg.peers) if (p.nuid) nuidMap.set(String(p.nuid), p.id);
+      setStatus('ok', 'stConnected');
+      if (msg.nertc && window.NERTC && !nertcMode) { nertcMode = true; nertcCfg = msg.nertc; } // 媒体走网易 NERTC 中转（同步置标志，addPeer 走 cell-only 分支；入会懒执行）
+      if (msg.rtc && msg.rtc.engine === 'volc' && !volcCfg) { volcMode = true; volcCfg = msg.rtc; } // 火山引擎
+      if (nertcDropTimer) { clearTimeout(nertcDropTimer); nertcDropTimer = null; } // 信令恢复，取消"断线退频道"看门狗
+      for (const p of msg.peers) addPeer(p.id, p.name, p.nuid); // 对端列表（addPeer 内 maybeStartNertc：有人才会真入会推流）
+      break;
+    }
+    case 'peer-joined':
+      if (msg.nuid) nuidMap.set(String(msg.nuid), msg.id);
+      addPeer(msg.id, msg.name, msg.nuid);
+      break;
+    case 'peer-left':
+      removePeer(msg.id);
+      break;
+    case 'host-left': // 房主离开：服务器已起 2 分钟解散定时器；本端显示提示，等 host-back 或 room-dissolve
+      reportError('host-left: 房主离开，等待返回');
+      showHostBanner(t('hostLeft'));
+      break;
+    case 'host-back':
+      reportError('host-back: 房主返回');
+      hideHostBanner();
+      toastMsg(t('hostBack'));
+      break;
+    case 'room-dissolve': // 房主超时未回，服务器解散房间 → 回大厅
+      reportError('room-dissolve: 房主超时未回，房间已解散');
+      hideHostBanner();
+      toastMsg(t('roomDissolved'), true);
+      leave();
+      break;
+    case 'vis': { // 对方页面切后台/回前台 → 驱动本端识别暂停/恢复
+      const p = peers.get(msg.from);
+      if (p) p.hidden = !!msg.hidden;
+      break;
+    }
+    case 'sub':
+      actPing(); // 对方在说话 = 活动
+      talkLine(msg);
+      break;
+  }
+}
+
+// ---------- 成员格子 ----------
+function addPeer(id, name, nuid) {
+  clearTimeout(peerGoneTimer); // 有对端在/回来了，取消"回大厅"倒计时
+  if (peers.has(id)) return peers.get(id);
+  // 媒体只走第三方 SFU（火山/云信），无 P2P：画面由 stream-subscribed 事件填充
+  const p = { id, name, cell: makeCell(id, name, false), nuid: nuid || 0 };
+  peers.set(id, p);
+  if (nuid) nuidMap.set(String(nuid), id);
+  updateCount();
+  maybeStartNertc(); // 第一个对端出现才入会（计费治理）
+  sendVis(); // 新对端不知道我是否在前台，立即同步（对方后台时我暂停识别推流）
+  return p;
+}
+
+function removePeer(id) {
+  const p = peers.get(id);
+  if (!p) return;
+  p.cell.remove();
+  peers.delete(id);
+  talkPend.delete(id); // 该说话人的未完成草稿气泡封口（若再来他的迟到消息会开新气泡）
+  updateCount();
+  if (peers.size === 0) nertcSoloLeave(); // 对方是唯一的人且走了：立刻退出 NERTC 频道停止计费
+}
+
+// ---------- 画面 ----------
+function makeCell(id, name, local) {
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  cell.dataset.id = id;
+  cell.dataset.name = name;
+  const v = document.createElement('video');
+  v.autoplay = true; v.playsInline = true;
+  if (local) v.muted = true; // 本地静音防回声
+  cell.appendChild(v);
+  const ph = document.createElement('div');
+  ph.className = 'placeholder';
+  ph.innerHTML = '<div class="avatar">' + esc((name[0] || '?').toUpperCase()) + '</div>' +
+    '<span>' + esc(local ? t('camOff') : t('waiting')) + '</span>';
+  cell.appendChild(ph);
+  const tag = document.createElement('div');
+  tag.className = 'tag';
+  tag.innerHTML = '<span class="dot' + (local ? ' ok' : '') + '"></span>' + esc(name) + (local ? t('meSuffix') : '');
+  cell.appendChild(tag);
+  grid.appendChild(cell);
+  return cell;
+}
+
+// NERTC 首帧后按 0 尺寸包装层反复重排 video——持续把包装链撑满格子（不动 video 本身，避免和 SDK 布局器互相打架）
+setInterval(() => {
+  if (!nertcMode) return;
+  for (const p of peers.values()) {
+    p.cell.querySelectorAll('video').forEach((vv) => {
+      let w = vv.parentElement;
+      while (w && w !== p.cell) {
+        if (w.style.getPropertyValue('width') !== '100%') {
+          w.style.setProperty('position', 'absolute', 'important');
+          w.style.setProperty('left', '0', 'important');
+          w.style.setProperty('top', '0', 'important');
+          w.style.setProperty('width', '100%', 'important');
+          w.style.setProperty('height', '100%', 'important');
+        }
+        w = w.parentElement;
+      }
+      if (vv.paused) vv.play().catch(() => {});
+    });
+  }
+}, 900);
+
+function setPlaceholder(cell, show) {
+  const ph = cell.querySelector('.placeholder');
+  if (ph) ph.style.display = show ? 'flex' : 'none';
+}
+// 自绘镜像（微信/Zoom 惯例：前置时自己看自己像照镜子）：只翻本地 video 显示，不改轨道不碰推流，对方看到的永远是原始画面。
+// iOS/WebKit 对前置摄像头 video 元素本来就自动镜像，再加 CSS 会双重翻转，跳过；桌面摄像头无 facingMode 也按前置镜像
+const IS_IOS = /iP(hone|od|ad)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function applySelfMirror(cell) {
+  let front = true;
+  try { const fm = camTrack && camTrack.getSettings && camTrack.getSettings().facingMode; if (fm) front = fm === 'user'; } catch {}
+  cell.classList.toggle('mir', front && !IS_IOS);
+}
+function renderLocal() {
+  let cell = grid.querySelector('.cell[data-id="local"]');
+  if (!cell) cell = makeCell('local', $('#nameInput').value.trim() || t('me'), true);
+  grid.insertBefore(cell, grid.firstChild); // 本地画面排第一
+  const v = cell.querySelector('video');
+  const hasVideo = localStream && localStream.getVideoTracks().some(tr => tr.readyState === 'live' && tr.enabled);
+  v.srcObject = hasVideo ? localStream : null;
+  setPlaceholder(cell, !hasVideo);
+  applySelfMirror(cell);
+  applyMainView();
+}
+// 1对1主画面互换（微信式）：selfMain=true 时自己是大窗、对方缩右上角小窗；点小窗切换。多人时不启用（保持对方大窗）。
+let selfMain = false;
+function applyMainView() { grid.classList.toggle('selfmain', selfMain && peers.size === 1); }
+// 点【当前的小窗】才切换（点大窗不切，避免误触）：非 selfMain 时小窗=本地；selfMain 时小窗=对方
+grid.addEventListener('click', (e) => {
+  if (peers.size !== 1) return;
+  const cell = e.target.closest('.cell');
+  if (!cell) return;
+  const isLocal = cell.dataset.id === 'local';
+  if ((!selfMain && isLocal) || (selfMain && !isLocal)) { selfMain = !selfMain; applyMainView(); }
+});
+function updateCount() {
+  grid.classList.toggle('solo', peers.size === 0);
+  applyMainView();
+  const names = [...peers.values()].map(p => p.name);
+  $('#callName').textContent = names.length === 0 ? t('inCall') : names.length === 1 ? names[0] : names[0] + ' +' + (names.length - 1);
+}
+
+// ---------- 通话时长 ----------
+// ---------- 空闲自动挂断（2026-12-07 业主定：1 分钟无活动=没在聊了，全停省计费） ----------
+// 活动 = 本地说话（VAD 有声）/ 收到字幕（对方在说）/ 触摸屏幕（在看）。仅在有对端且字幕开启时判定
+//（独自等人零计费无需挂断；字幕关闭时没有语音信号可判，交给后台2分钟/静音看门狗等其他闸门）
+const IDLE_HANGUP_MS = 60000;
+let idleActTs = 0, idleWatch = null;
+function actPing() { idleActTs = Date.now(); nertcLastVoice = Date.now(); } // 触摸屏幕同时给 5 分钟静音看门狗续命（纯看不说话的视频通话不被误退）
+document.addEventListener('pointerdown', () => { if (joinedOnce && !manualLeave) actPing(); }); // 触摸屏幕=人在看
+function startIdleWatch() {
+  actPing();
+  clearInterval(idleWatch);
+  idleWatch = setInterval(() => {
+    if (manualLeave || !joinedOnce) { clearInterval(idleWatch); idleWatch = null; return; }
+    if (peers.size === 0 || !subOn) { actPing(); return; }
+    if (Date.now() - idleActTs > IDLE_HANGUP_MS) {
+      clearInterval(idleWatch); idleWatch = null;
+      reportError('idle-hangup: 60s 无活动自动挂断');
+      toastMsg(t('idleHangup'), true);
+      leave();
+    }
+  }, 5000);
+}
+let callTimer = null, callSecs = 0;
+function startCallTimer() {
+  stopCallTimer(); callSecs = 0; tickCall();
+  callTimer = setInterval(() => { callSecs++; tickCall(); }, 1000);
+}
+function tickCall() {
+  const m = String(Math.floor(callSecs / 60)).padStart(2, '0'), s = String(callSecs % 60).padStart(2, '0');
+  $('#callTime').textContent = m + ':' + s;
+}
+function stopCallTimer() { clearInterval(callTimer); callTimer = null; }
+
+// ---------- 控制 ----------
+function toggleMic() {
+  if (!micTrack) return toastMsg(t('noMic'), true);
+  micOn = !micOn;
+  micTrack.enabled = micOn;
+  $('#micBtn').classList.toggle('off', !micOn);
+}
+function toggleCam() {
+  camOn = !camOn;
+  if (camTrack) camTrack.enabled = camOn;
+  $('#camBtn').classList.toggle('off', !camOn);
+  renderLocal();
+}
+
+// 通话中前后摄像头切换（检测到多个摄像头才显示按钮）
+async function updateFlipBtn() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    $('#flipBtn').style.display = devs.filter(d => d.kind === 'videoinput').length > 1 ? '' : 'none';
+  } catch {}
+}
+// 按 label 猜朝向（多摄手机枚举顺序不可靠；翻转只认前/后语义，绝不切到微距/景深/人像副摄）
+function facingOfLabel(label) {
+  const l = String(label || '').toLowerCase();
+  if (/back|rear|environment|后置|sau|belakang/.test(l)) return 'environment';
+  if (/front|user|facing front|前置|trước|depan/.test(l)) return 'user';
+  return '';
+}
+async function switchCamera() {
+  const tIn = Date.now(); // 全流程计时（定位"翻转要 6 秒"卡在哪一步）
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  if (devs.length < 2) return toastMsg(t('oneCam'), true);
+  // 只在前置↔后置之间切：当前朝向从轨道 settings 取，目标=取反（后置固定 1x，不做变焦）
+  let curFacing = '';
+  try { curFacing = (camTrack && camTrack.getSettings && camTrack.getSettings().facingMode) || ''; } catch {}
+  const target = curFacing === 'environment' ? 'user' : 'environment';
+  const q = curQuality();
+  if (volcMode && volcEngine) {
+    // 火山原生热切采集设备；按 label 选目标朝向设备（选不到退回轮询，至少能切）
+    let next = devs.find((d) => facingOfLabel(d.label) === target);
+    if (!next) { const cur = camTrack ? camTrack.getSettings().deviceId : ''; const i = devs.findIndex((d) => d.deviceId === cur); next = devs[(i + 1) % devs.length]; }
+    try {
+      await volcEngine.setVideoCaptureDevice(next.deviceId);
+      camTrack = await volcEngine.getLocalStreamTrack(0, 'video') || camTrack;
+      if (camTrack) { camTrack.enabled = camOn; camTrack.contentHint = 'motion'; }
+      if (localStream) { const oldv = localStream.getVideoTracks()[0]; localStream.addTrack(camTrack); if (oldv && oldv !== camTrack) localStream.removeTrack(oldv); }
+      renderLocal();
+      toastMsg(next.label || t('camSwitched'));
+    } catch (e) { reportError('volc-flip: ' + e.message); toastMsg(t('noMedia'), true); }
+    return;
+  }
+  let ns;
+  const tGum0 = Date.now();
+  let gumExact = true;
+  try {
+    ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: target }, width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: 30 } } });
+  } catch {
+    gumExact = false; // exact 不被支持→ideal 再开一次相机（这会让相机冷启动翻倍，日志可见）
+    try { ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: target }, width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: 30 } } }); }
+    catch { return toastMsg(t('noMedia'), true); }
+  }
+  const tGum = Date.now() - tGum0;
+  const nt = ns.getVideoTracks()[0];
+  nt.enabled = camOn; nt.contentHint = 'motion';
+  const newDevId = (nt.getSettings && nt.getSettings().deviceId) || '';
+  const old = camTrack;
+  camTrack = nt;
+  if (localStream) { if (old) localStream.removeTrack(old); localStream.addTrack(nt); }
+  renderLocal(); // 提前刷新本地预览（不等重推流完成，自己这边先不黑）
+  if (nertcActive() && nertcClient && nertcStream) {
+    { const cs = $('#camSelect'); if (newDevId && [...cs.options].some((o) => o.value === newDevId)) cs.value = newDevId; } // 大厅选择器同步到目标摄像头
+    // 快路径（1208 逐步计时实锤：init() 要 6-8s 是翻转慢的大头，相机/麦/publish 都 <300ms）：
+    // 用 SDK 的 Stream.replaceTrack 在引擎内换发送轨——不 close、不 init、不重推，远端订阅无缝续上新画面（连黑屏都没有）。
+    // 校验：换轨后流里的视频轨必须已是新相机（deviceId 命中或同一 track），否则视为失败走慢路径，绝不静默卡旧画面。
+    let fast = false;
+    try {
+      if (typeof nertcStream.replaceTrack === 'function') {
+        nertcStream.replaceTrack({ track: nt, mediaType: 'video', external: true });
+        const cur = nertcStream.getVideoTrack && nertcStream.getVideoTrack();
+        const curDev = cur && cur.getSettings && cur.getSettings().deviceId;
+        fast = (cur === nt) || (!!newDevId && curDev === newDevId);
+        reportError('nertc-flip: replaceTrack 快路径 ' + (fast ? 'OK' : '校验未过→重推流') + ' facing=' + target + ' 耗时=' + (Date.now() - tIn) + 'ms');
+      }
+    } catch (e) { reportError('nertc-flip-replaceTrack: ' + ((e && e.message) || e) + ' → 重推流兜底'); fast = false; }
+    if (!fast) {
+      // 慢路径：退流→close→重采麦→重建流→init→重推。
+      // ⚠ close() 必须保留（2026-12-08 实锤）：不 close 旧流，SDK 不发新流通知，对方永远收不到 stream-added=永久黑屏
+      try {
+        const t0 = Date.now();
+        await nertcClient.unpublish(nertcStream);
+        const t1 = Date.now();
+        nertcStream.close();
+        await reacquireMicOnly(); // 只重采麦（close 杀麦轨），不再重开相机
+        const t2 = Date.now();
+        if (!nertcClient) throw new Error('已离房，取消重推'); // 竞态：中途对方离开触发 stopNertc
+        nertcStream = NERTC.createStream({ audio: !!micTrack, video: !!camTrack, audioSource: micTrack || undefined, videoSource: camTrack || undefined, client: nertcClient, uid: myNuid });
+        await nertcStream.init();
+        const t3 = Date.now();
+        if (!nertcClient) throw new Error('已离房，取消重推');
+        await nertcClient.publish(nertcStream);
+        const t4 = Date.now();
+        reportError('nertc-flip: 重推流成功 facing=' + target + ' dev=' + String(newDevId).slice(0, 10) +
+          ' | 点击→相机=' + (tGum0 - tIn) + ' 相机=' + tGum + (gumExact ? '' : '(ideal重试)') + ' unpublish=' + (t1 - t0) + ' 麦=' + (t2 - t1) + ' init=' + (t3 - t2) + ' publish=' + (t4 - t3) + ' 合计=' + (t4 - tIn) + 'ms');
+      } catch (e) { reportError('nertc-flip-repub: ' + ((e && e.message) || JSON.stringify(e))); }
+    }
+  }
+  if (old) old.stop();
+  renderLocal();
+  toastMsg(t('camSwitched'));
+}
+
+// ---------- 实时翻译字幕：采集麦克风 16k PCM 推给服务器识别翻译 ----------
+// ---------- 对话历史（2026-12-07）：云端为主（服务器按房间持久化，join/joined 下发 hist，换设备/清缓存可恢复），localStorage 为离线兜底 ----------
+let histFromServer = false; // 本次已加载云端历史 → 本地兜底不再覆盖
+const talkKey = () => 'vc-talk-' + DEVFP.slice(0, 8) + '-' + SITE + '-' + room;
+function talkSave(m) {
+  try {
+    let arr = JSON.parse(localStorage.getItem(talkKey()) || '[]');
+    arr.push({ n: m.name || '', me: m.from === selfId ? 1 : 0, t: m.text || '', o: m.orig || '', ts: Date.now() });
+    if (arr.length > 200) arr = arr.slice(-200);
+    localStorage.setItem(talkKey(), JSON.stringify(arr));
+  } catch {}
+}
+function talkRender(arr) {
+  const talk = $('#talk');
+  talk.innerHTML = ''; talkPend.clear(); // 幂等：重连再次进房以传入存档重建，不会重复
+  for (const h of arr) {
+    const me = h.me === 1 || (!!h.fp && h.fp === DEVFP); // 云端条目用 fp 判"我"（跨设备稳定），本地条目用 me 标记
+    const el = document.createElement('div');
+    el.className = 'tl' + (me ? ' me' : '');
+    el.innerHTML = '<div class="who">' + esc(me ? t('me') : (h.n || '')) + '</div>'
+      + '<div class="tr">' + esc(h.t || '') + '</div>'
+      + (h.o && h.o !== h.t ? '<div class="og">' + esc(h.o) + '</div>' : '');
+    talk.appendChild(el);
+  }
+  if (arr.length) { talk.scrollTop = talk.scrollHeight; if (subOn) talk.style.display = 'flex'; }
+}
+function talkRestore() { if (histFromServer) return; let arr = []; try { arr = JSON.parse(localStorage.getItem(talkKey()) || '[]'); } catch {} talkRender(arr); }
+function talkLoadHist(h) { if (Array.isArray(h) && h.length) { histFromServer = true; talkRender(h); } }
+// ---------- 对话实录：双方每句话一个气泡（译文大字+原文小字），新句底部冒出、旧句向上滚，保留最近 40 句 ----------
+const talkPend = new Map(); // from -> 当前句的草稿气泡（partial 原地更新，定句洗白为正式版）
+function talkLine(m) {
+  if (!subOn) return; // 字幕开关关闭时不显示对话面板
+  const talk = $('#talk');
+  const me = m.from === selfId;
+  let el = talkPend.get(m.from);
+  const who = '<div class="who">' + esc(me ? t('me') : (m.name || '')) + '</div>';
+  if (m.partial) {
+    if (!el) { el = document.createElement('div'); el.className = 'tl' + (me ? ' me' : ''); talk.appendChild(el); talkPend.set(m.from, el); }
+    el.innerHTML = who
+      + '<div class="tr draft">' + esc(m.trans || m.orig || '') + '…</div>'
+      + (m.trans ? '<div class="og">' + esc(m.orig || '') + '</div>' : '');
+  } else {
+    if (el) talkPend.delete(m.from); // 复用草稿气泡洗白为正式译文
+    else { el = document.createElement('div'); el.className = 'tl' + (me ? ' me' : ''); talk.appendChild(el); }
+    el.innerHTML = who
+      + '<div class="tr">' + esc(m.text || '') + '</div>'
+      + (m.orig && m.orig !== m.text ? '<div class="og">' + esc(m.orig) + '</div>' : '');
+    talkSave(m); // 定句落盘（按设备指纹+房间），下次进房自动恢复
+  }
+  while (talk.children.length > 200) talk.removeChild(talk.firstChild); // 与 localStorage 存档同上限（200 句），恢复的历史不被新消息挤掉
+  talk.scrollTop = talk.scrollHeight; // 新句把旧句往上顶
+  talk.style.display = 'flex';
+}
+let subOn = false, subCtx = null, subNode = null, subGain = null, subSrc = null, pcmBuf = [], subSendTimer = null;
+async function toggleSubs() {
+  if (subOn) return stopSubs();
+  if (!micTrack) return toastMsg(t('subNeedMic'), true);
+  subOn = true; subAgc = 1;
+  $('#subBtn').classList.add('active');
+  try { subCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 }); }
+  catch {
+    try { subCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch { subOn = false; $('#subBtn').classList.remove('active'); return toastMsg(t('noMedia'), true); }
+  }
+  // iOS 自动播放策略：异步链里创建的 AudioContext 可能是 suspended，首次触摸屏幕时补解锁
+  if (subCtx.state === 'suspended') subCtx.resume().catch(() => {});
+  const unlockSub = () => { try { if (subCtx && subCtx.state === 'suspended') subCtx.resume(); } catch {} };
+  document.addEventListener('touchend', unlockSub, { once: true });
+  document.addEventListener('pointerdown', unlockSub, { once: true });
+  subSrc = subCtx.createMediaStreamSource(new MediaStream([micTrack]));
+  const workletCode = 'class P extends AudioWorkletProcessor{constructor(){super();}process(i){const c=i[0]&&i[0][0];if(c&&c.length)this.port.postMessage(c);return true;}}registerProcessor("pcm",P);';
+  try {
+    await subCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' })));
+    subNode = new AudioWorkletNode(subCtx, 'pcm');
+    subNode.port.onmessage = (e) => collectPcm(e.data);
+  } catch {
+    subNode = subCtx.createScriptProcessor(4096, 1, 1);
+    subNode.onaudioprocess = (e) => collectPcm(e.inputBuffer.getChannelData(0));
+  }
+  subGain = subCtx.createGain(); subGain.gain.value = 0; // 静音输出防回声
+  subSrc.connect(subNode); subNode.connect(subGain); subGain.connect(subCtx.destination);
+  subSendTimer = setInterval(flushPcm, 120);
+  if ($('#talk').children.length) { $('#talk').style.display = 'flex'; $('#talk').scrollTop = $('#talk').scrollHeight; } // 重开字幕时找回历史对话
+  toastMsg(t('subOn'));
+}
+function stopSubs() {
+  if (!subOn) return;
+  subOn = false;
+  $('#subBtn').classList.remove('active');
+  sendSignal({ type: 'asr', end: true });
+  clearInterval(subSendTimer);
+  try { subSrc && subSrc.disconnect(); subNode && subNode.disconnect(); subGain && subGain.disconnect(); subCtx && subCtx.close(); } catch {}
+  subCtx = subNode = subGain = subSrc = null; pcmBuf = []; subSilentMs = 0; subLastT = 0; subPreroll = []; subSpoke = false;
+  $('#talk').style.display = 'none'; // 历史保留，重开字幕即恢复显示
+  toastMsg(t('subOff'));
+}
+let subAgc = 1; // 轻量 AGC：手机麦音量低时识别不灵敏，按峰值把音量抬到 ~0.85（最多 4 倍，平滑避免泵动）
+function collectPcm(float) {
+  const step = Math.round((subCtx && subCtx.sampleRate) / 16000) || 1;
+  let peak = 0;
+  for (let i = 0; i < float.length; i += step) { const a = Math.abs(float[i]); if (a > peak) peak = a; }
+  if (peak > 0.002) { const target = Math.min(2.5, Math.max(1, 0.85 / peak)); subAgc = subAgc * 0.85 + target * 0.15; } // 上限 2.5x：浏览器已有 autoGainControl，双重放大易失真
+  else subAgc = subAgc * 0.95 + 1 * 0.05;
+  for (let i = 0; i < float.length; i += step) {
+    let v = float[i] * subAgc; v = v < -1 ? -1 : v > 1 ? 1 : v;
+    pcmBuf.push(v < 0 ? v * 32768 : v * 32767);
+  }
+}
+// 客户端 VAD 门控：静音不推流（省约一半上行带宽，烂线路下字幕/通话不再互抢）；恢复说话带 300ms 预卷，首字不丢
+let subSilentMs = 0, subLastT = 0, subPreroll = [], subSpoke = false;
+function sendPcm(pcm) {
+  const u8 = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  let bin = '';
+  for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+  sendSignal({ type: 'asr', chunk: btoa(bin) });
+}
+// 有人在看吗（2026-12-07 计费优化）：对方全部离开房间、或对方页面都在后台（没人看字幕）→ 暂停识别与翻译。
+// 旧版对方走了/切后台后，本端还在持续推 PCM→讯飞识别→DeepSeek 翻译，纯烧额度；vis 信号兼容旧客户端（不发=在看）
+function anyPeerWatching() { return peers.size > 0 && [...peers.values()].some((p) => !p.hidden); }
+function flushPcm() {
+  if (!anyPeerWatching()) {
+    // 暂停：只保留 300ms 缓冲（恢复时首字不丢），说话中的句子立即 end 收尾，不再产生识别/翻译调用
+    if (pcmBuf.length > 4800) pcmBuf = pcmBuf.slice(pcmBuf.length - 4800);
+    if (subSpoke) { subSpoke = false; sendSignal({ type: 'asr', end: true }); }
+    return;
+  }
+  if (pcmBuf.length > 16000) pcmBuf = pcmBuf.slice(pcmBuf.length - 16000); // 信道拥塞时丢最旧，保实时不追债
+  if (!pcmBuf.length) return;
+  const n = Math.min(pcmBuf.length, 3200); // 200ms @16k
+  const pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++) pcm[i] = pcmBuf[i];
+  pcmBuf = pcmBuf.slice(n);
+  let sum = 0; for (let i = 0; i < n; i++) sum += pcm[i] * pcm[i];
+  const rms = Math.sqrt(sum / n);
+  const now = Date.now(); const dt = subLastT ? Math.min(500, now - subLastT) : 120; subLastT = now;
+  if (rms < 700) {
+    subSilentMs += dt;
+    subPreroll.push(...pcm); if (subPreroll.length > 4800) subPreroll = subPreroll.slice(-4800);
+    if (subSilentMs > 1500) {
+      // 主动定句（2026-12-06）：不再等引擎 eos 自然收尾——晚间讯飞集群负载高时定句要 5~8s，还会 10019 掐死会话；
+      // 静音 1.5s 直接发 end 关会话立即出定句，下次开口自动重建（300ms 预卷防丢首字）
+      if (subSpoke) { subSpoke = false; sendSignal({ type: 'asr', end: true }); }
+      return;
+    }
+  } else {
+    subSilentMs = 0; subSpoke = true;
+    nertcLastVoice = Date.now(); actPing(); // 有人说话 → 计费看门狗续命 + 空闲挂断计时重置
+    if (!nertcClient && peers.size > 0) maybeStartNertc(); // 静音退频道后重新开口：立刻重进
+    if (subPreroll.length) { const pre = Int16Array.from(subPreroll); subPreroll = []; sendPcm(pre); }
+  }
+  sendPcm(pcm);
+}
+
+async function copyInvite() {
+  // 分享链接免密进房（2026-12-09 业主）：向后端要一个 1 小时短时令牌（不暴露密码），客人点开自动填好房间+名字，一键进房
+  let inviteQ = '';
+  try {
+    const j = await (await fetch('api/invite?room=' + encodeURIComponent(room) + '&pass=' + encodeURIComponent(myPass) + '&site=' + SITE, { cache: 'no-store' })).json();
+    if (j && j.token) inviteQ = '&invite=' + encodeURIComponent(j.token);
+    else reportError('invite-mint-fail: ' + JSON.stringify(j).slice(0, 80));
+  } catch (e) { reportError('invite-mint-err: ' + e.message); }
+  const nameQ = '&name=' + encodeURIComponent(t('guestName') || '朋友');
+  const shareOrigin = location.origin; // 多机联邦部署时可改成固定对外域名
+  const url = shareOrigin + location.pathname + '?room=' + encodeURIComponent(room) + nameQ + inviteQ + (RTC_PREF ? '&rtc=' + RTC_PREF : ''); // 保持所在站点路径；测试参数随链接传递（双方必须同引擎）
+  navigator.clipboard.writeText(url)
+    .then(() => toastMsg(t('copied')))
+    .catch(() => prompt(t('copyPrompt'), url));
+}
+// 房主离开横幅（host-left 显示，host-back/room-dissolve 隐藏）——顶部常驻提示，比一闪而过的 toast 更适合"等待中"状态
+let hostBannerEl = null;
+function showHostBanner(text) {
+  if (!hostBannerEl) {
+    hostBannerEl = document.createElement('div');
+    hostBannerEl.style.cssText = 'position:fixed;left:50%;top:8%;transform:translateX(-50%);background:rgba(200,120,0,.92);color:#fff;padding:8px 16px;border-radius:16px;font-size:14px;z-index:9999;box-shadow:0 2px 10px rgba(0,0,0,.3);max-width:88%;text-align:center';
+    document.body.appendChild(hostBannerEl);
+  }
+  hostBannerEl.textContent = text; hostBannerEl.style.display = 'block';
+}
+function hideHostBanner() { if (hostBannerEl) hostBannerEl.style.display = 'none'; }
+
+function leave() {
+  manualLeave = true; joinedOnce = false; // 主动挂断：禁止自动重连
+  clearInterval(idleWatch); idleWatch = null;
+  clearInterval(actBeat); actBeat = null; // 停 app 级心跳
+  clearTimeout(peerGoneTimer); peerGoneTimer = null; // 取消"对方离开回大厅"倒计时（手动挂断时别重复触发）
+  hideHostBanner(); // 清房主离开横幅
+  if (reconnTimer) { clearTimeout(reconnTimer); reconnTimer = null; }
+  if (nertcDropTimer) { clearTimeout(nertcDropTimer); nertcDropTimer = null; }
+  stopNertc(); nertcCfg = null; volcCfg = null;
+  stopSubs();
+  if (transport) { transport.send({ type: 'leave' }); transport.close(); transport = null; }
+  for (const p of peers.values()) p.cell.remove();
+  peers.clear();
+  if (localStream) localStream.getTracks().forEach(tr => tr.stop());
+  localStream = null; camTrack = null; micTrack = null;
+  if (ws) { ws.onclose = null; try { ws.close(); } catch {} ws = null; }
+  grid.innerHTML = '';
+  talkPend.clear(); const tk = $('#talk'); tk.innerHTML = ''; tk.style.display = 'none'; histFromServer = false; // 对话实录随挂断清空（云端/本地存档都在，重进恢复）
+  stopCallTimer();
+  document.body.classList.remove('incall');
+  $('#stage').style.display = 'none';
+  $('#lobby').style.display = 'flex';
+  $('#joinBtn').disabled = false;
+  $('#joinBtn').textContent = t('join');
+  $('#micBtn').classList.remove('off');
+  $('#camBtn').classList.remove('off');
+  $('#flipBtn').style.display = 'none';
+  setStatus('', 'stIdle');
+  loadDevices();
+  if (verPending) location.reload(); // 通话期间检测到新版本，挂断立即刷新
+}
+
+window.addEventListener('beforeunload', () => {
+  if (transport && transport.mode === 'poll') navigator.sendBeacon('api/poll?action=leave', JSON.stringify({ room, from: selfId, site: SITE, stk: selfStk }));
+  else if (ws) ws.close();
+});
+
+// ---------- 视口自适应：跟随手机浏览器地址栏伸缩/键盘弹出/转屏 ----------
+function fitViewport() {
+  const h = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+  document.documentElement.style.setProperty('--app-h', h + 'px');
+}
+window.addEventListener('resize', fitViewport);
+window.addEventListener('orientationchange', () => setTimeout(fitViewport, 120));
+if (window.visualViewport) window.visualViewport.addEventListener('resize', fitViewport);
+fitViewport();
+
+// ---------- 版本自检：服务器 index.html 更新后，空闲页自动刷新、通话中挂断后刷新（防旧缓存页停留在旧布局/旧修复） ----------
+let verCur = null, verPending = false;
+async function checkVer() {
+  try {
+    const j = await (await fetch('api/version', { cache: 'no-store' })).json();
+    if (verCur === null) { verCur = j.v; return; }
+    if (j.v !== verCur) {
+      verCur = j.v;
+      if (document.body.classList.contains('incall')) {
+        if (!verPending) { verPending = true; toastMsg(t('verUpd')); }
+      } else location.reload();
+    }
+  } catch {}
+}
+setInterval(checkVer, 60000); checkVer();
+
+// iOS 兜底：若页面仍处于自动放大态（聚焦小字号输入框触发，scale>1），用 viewport meta 对调强制复位
+function resetZoom() {
+  const vv = window.visualViewport;
+  if (!vv || vv.scale <= 1.01) return;
+  const meta = document.querySelector('meta[name=viewport]');
+  const orig = meta.content;
+  meta.content = 'width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover';
+  setTimeout(() => { meta.content = orig; }, 80);
+}
+
+// ---------- 启动 ----------
+const advEl = document.querySelector('details.adv'); // 高级设置折叠状态记忆（调过设备的人下次还展开）
+if (localStorage.getItem('vc-adv') === '1') advEl.open = true;
+advEl.addEventListener('toggle', () => localStorage.setItem('vc-adv', advEl.open ? '1' : '0'));
+// 界面语言下拉按站点裁剪：主站只有 中/印尼，英文站只有 中/英（applyLang 会回填选中值）
+$('#langSelect').innerHTML = EN_SITE
+  ? '<option value="zh">中文</option><option value="en">English</option><option value="vi">Việt</option>'
+  : '<option value="zh">中文</option><option value="id">Indonesia</option>';
+loadDevices();
+applyLang();
+// 免密分享链接自动进房（2026-12-09 业主）：带 invite 令牌打开→房间/名字已自动填好，直接触发进房，
+// 只弹一次系统摄像头授权（省掉再点"进入房间"）。仅本次页面加载自动一次；手动挂断回大厅后不再自动弹。
+let autoJoinFired = false;
+if (inviteToken && !autoJoinFired) {
+  autoJoinFired = true;
+  setTimeout(() => { if (!joinedOnce && !manualLeave && $('#roomInput').value) { reportError('invite-autojoin'); join(); } }, 700);
+}
+if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', () => { loadDevices(); updateFlipBtn(); });
+</script>
+</body>
+</html>
