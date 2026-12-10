@@ -852,15 +852,28 @@ function runCaptcha() {
       pieceEl.style.top = (j.y - 20) + 'px'; pieceEl.style.left = '0px';
     }).catch(() => {});
     load();
+    // 拖拽实现（12-10 二修，iOS 真机"滑不动"）：不依赖 setPointerCapture（WebKit 上捕获易丢），
+    // move/up 全挂 window——手指滑出 40px 小块也不丢事件；piece 自身 touch-action:none 防页面滚动抢手势；
+    // 拼图块加脉冲光圈提示"这块能拖"。
+    pieceEl.style.touchAction = 'none';
+    pieceEl.style.webkitUserSelect = 'none'; pieceEl.style.webkitTouchCallout = 'none';
+    const st = document.createElement('style'); st.textContent = '@keyframes capPulse{0%,100%{box-shadow:0 0 0 0 rgba(255,255,255,.95)}50%{box-shadow:0 0 0 9px rgba(255,255,255,0)}}'; ov.appendChild(st);
+    pieceEl.style.animation = 'capPulse 1.4s infinite';
     let dragging = false, sx = 0, x = 0, pts = 0, t0 = 0;
-    pieceEl.addEventListener('pointerdown', (e) => { dragging = true; sx = e.clientX - x; pts = 0; t0 = Date.now(); try { pieceEl.setPointerCapture(e.pointerId); } catch {} pieceEl.style.cursor = 'grabbing'; e.preventDefault(); });
-    pieceEl.addEventListener('pointermove', (e) => {
+    const onDown = (e) => {
+      dragging = true; pts = 0; t0 = Date.now();
+      sx = e.clientX - x;
+      pieceEl.style.cursor = 'grabbing'; pieceEl.style.animation = 'none';
+      if (e.cancelable) e.preventDefault();
+    };
+    const onMove = (e) => {
       if (!dragging) return;
       const max = (stageEl.clientWidth || 320) - 40;
       x = Math.max(0, Math.min(max, e.clientX - sx)); pts++;
       pieceEl.style.left = x + 'px';
-    });
-    const finish = () => {
+      if (e.cancelable) e.preventDefault();
+    };
+    const onUp = () => {
       if (!dragging) return;
       dragging = false; pieceEl.style.cursor = 'grab';
       if (!ch) return;
@@ -869,16 +882,19 @@ function runCaptcha() {
         .then((j) => {
           if (dead) return;
           if (j.ok) {
-            dead = true; ov.remove();
+            dead = true; off(); ov.remove();
             capToken = j.token; try { sessionStorage.setItem('vc-ctk', j.token); } catch {}
             resolve(j.token);
-          } else { toastMsg(t('capFail'), true); x = 0; load(); }
+          } else { toastMsg(t('capFail'), true); x = 0; pieceEl.style.left = '0px'; load(); }
         })
         .catch(() => { if (!dead) { toastMsg(t('capFail'), true); load(); } });
     };
-    pieceEl.addEventListener('pointerup', finish);
-    pieceEl.addEventListener('pointercancel', finish);
-    ov.querySelector('.capClose').onclick = () => { dead = true; ov.remove(); reject(new Error('cancel')); };
+    const off = () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); window.removeEventListener('pointercancel', onUp); };
+    pieceEl.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    ov.querySelector('.capClose').onclick = () => { dead = true; off(); ov.remove(); reject(new Error('cancel')); };
   });
 }
 
