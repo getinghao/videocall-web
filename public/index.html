@@ -343,6 +343,7 @@ let nertcClient = null, nertcStream = null, myNuid = 0, nertcMode = false;
 // 2026-12-07 双引擎化：joined 带 nertc=网易 NERTC（默认）或 rtc.engine=volc（火山，env RTC_ENGINE=volc 才下发）；生命周期闸门共用
 let nertcCfg = null, nertcStarting = false, nertcDropTimer = null;
 let volcCfg = null, volcEngine = null, volcMode = false;
+let soloOut = false; // 12-10 软退频：对端全走→只 leaveRoom 停计费，引擎/采集保活（预览不黑）；重进走 volcRejoin；stopNertc 硬清理时复位
 const nuidMap = new Map(); // SFU 数字 uid -> 成员 id
 function nertcActive() { return nertcMode || volcMode; }
 function rtcJoined() { return !!(nertcClient || volcEngine); }
@@ -386,6 +387,12 @@ async function reacquireMicOnly() {
 }
 function maybeStartNertc() {
   if (nertcStarting || peers.size === 0) return; // 房间里没人才不 join
+  if (soloOut && volcEngine) { // 软退频中有人回来 → 原引擎重进（采集未断，无黑屏）；失败退回全量重建
+    nertcStarting = true;
+    volcRejoin().catch((e) => { reportError('volc-rejoin-fail: ' + ((e && e.message) || e) + ' → 全量重进'); soloOut = false; stopNertc(); return startVolc(volcCfg); })
+      .then(() => { nertcStarting = false; nertcArmIdle(); });
+    return;
+  }
   if (volcMode && volcCfg && !volcEngine) {
     nertcStarting = true;
     startVolc(volcCfg).catch(() => {}).then(() => { nertcStarting = false; nertcArmIdle(); });
@@ -397,15 +404,21 @@ function maybeStartNertc() {
   }
 }
 function nertcSoloLeave() { // 对端全走/信令失联 → 退频道停止计费；保留引擎标志，有人回来 maybeStartNertc 自动重进
-  if (!rtcJoined()) return;
+  if (!rtcJoined() || soloOut) return;
   reportError('rtc-solo-leave');
+  if (volcEngine) {
+    // 12-10 二修（业主真机："挂断后短暂黑屏再出预览"）：火山内部采集下 stopNertc 会连相机/麦一起停，
+    // 重采也有 ~1s 闪烁。改软退频——只 leaveRoom 停计费，引擎与采集保活：本端保持"等待朋友进入"的
+    // 预览画面零中断；对端回来 volcRejoin 原引擎重进（比全量重建快且无黑屏）。挂断/断线重连/关页仍走
+    // stopNertc 硬清理释放设备；离频道期间停计费看门狗（无费可停），重进时 nertcArmIdle 重新武装。
+    soloOut = true;
+    try { volcEngine.leaveRoom(); } catch {}
+    if (nertcIdleTimer) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; }
+    return;
+  }
   stopNertc();
-  if (volcCfg) volcMode = true;
   if (nertcCfg && window.NERTC) nertcMode = true;
-  // 12-10 修复（业主真机抓出"访客挂断后本端黑屏"）：火山是引擎内部采集，stopNertc 连摄像头/麦克风一起停，
-  // 等待对端回来的 60 秒里本端黑屏且字幕麦死。独退的目的只是离频道停计费，本地预览不该陪葬——
-  // 立即重采轨道恢复预览+字幕麦（对端回来 startVolc 会再切回引擎采集，ensureLiveTracks 自带死轨检测）。
-  ensureLiveTracks().catch(() => {});
+  ensureLiveTracks().catch(() => {}); // NERTC 注入模式：只死注入麦轨，重采恢复字幕麦（相机本就是自有轨不受影响）
 }
 // 计费看门狗（2026-12-07，账单 7460 分钟 vs 真实 278 分钟视频的根治）：
 // SFU 音频按"在房时长"计费——独自在频道、页面被系统冻结、重连后对方没回来，都会持续烧分钟。
@@ -586,7 +599,7 @@ function stopNertc() {
   try { if (volcEngine) { volcEngine.stopAudioCapture(); volcEngine.stopVideoCapture(); } } catch {}
   try { volcEngine && volcEngine.leaveRoom(); } catch {}
   try { volcEngine && VERTC.destroyEngine(volcEngine); } catch {}
-  volcEngine = null; volcMode = false;
+  volcEngine = null; volcMode = false; soloOut = false; // 硬清理=软退频状态终结
 }
 // ---------- 火山引擎 RTC（2026-12-07 准备，joined 带 rtc.engine=volc 才启用；默认线上仍是 NERTC） ----------
 // 与 NERTC 的关键差异：Web SDK 不支持注入外部轨道（startVideoCapture 只收 deviceId），
@@ -669,10 +682,20 @@ async function startVolc(cfg) {
     volcMode = true;
     reportError('volc-live room=' + tj.room + ' uid=' + tj.uid + ' cam=' + !!camTrack + ' mic=' + !!micTrack);
   } catch (e) {
-    volcEngine = null; volcMode = false;
+    volcEngine = null; volcMode = false; soloOut = false;
     reportError('volc: ' + ((e && e.message) || JSON.stringify(e)));
     toastMsg('音视频中转连接失败，请挂断后重试', true);
   }
+}
+// 软退频后重进（12-10）：引擎与采集都活着，只需新 token 重 join + 重 publish——预览零中断、无黑屏
+async function volcRejoin() {
+  const tj = await (await fetch('api/volc/token?room=' + encodeURIComponent(room) + '&site=' + SITE + '&tk=' + encodeURIComponent(selfNtk))).json();
+  if (!tj || !tj.token) throw new Error('volc token 接口异常: ' + JSON.stringify(tj).slice(0, 80));
+  await volcEngine.joinRoom(tj.token, tj.room, { userId: tj.uid }, { isAutoPublish: false, isAutoSubscribeAudio: true, isAutoSubscribeVideo: true });
+  try { volcEngine.setAudioVolumeIndicationInterval(500); } catch {}
+  soloOut = false;
+  await volcEngine.publishStream(VERTC.MediaType ? VERTC.MediaType.AUDIO_AND_VIDEO : 'audio_and_video');
+  reportError('volc-rejoin room=' + tj.room + ' uid=' + tj.uid);
 }
 let localStream = null, camTrack = null, micTrack = null;
 let micOn = true, camOn = true;
@@ -1016,7 +1039,7 @@ document.addEventListener('visibilitychange', () => {
   } else {
     if (bgTimer) { clearTimeout(bgTimer); bgTimer = null; }
     if (joinedOnce && !manualLeave && (!transport || (ws && ws.readyState !== 1))) scheduleReconn(true);
-    else if (nertcActive() && !rtcJoined() && peers.size > 0) maybeStartNertc(); // 回前台且有人在：自动回频道
+    else if (nertcActive() && (soloOut || !rtcJoined()) && peers.size > 0) maybeStartNertc(); // 回前台且有人在：自动回频道（soloOut=引擎活着但软退频中，rtcJoined 仍为 true 也要触发）
   }
 });
 window.addEventListener('online', () => { if (joinedOnce && !manualLeave && (!transport || (ws && ws.readyState !== 1))) scheduleReconn(true); });
