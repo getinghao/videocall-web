@@ -324,6 +324,16 @@ function histGet(room, fp) {
 function histLoad() {
   try {
     for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(HIST_FILE, 'utf8')))) if (Array.isArray(v) && v.length) hist.set(k, v);
+    // M-A 迁移（12-10 业主：更新不得清聊天记录缓存）：存量无 p 条目回填 p=该房间全部发言设备指纹集
+    // → 老对话原参与设备照常云端恢复（浏览器缓存本就未动过）；新设备/新人依旧什么都看不到（隐私目标不变）。
+    let mig = false;
+    for (const [, arr] of hist) {
+      if (arr.some((h) => !h.p)) {
+        const ps = [...new Set(arr.map((h) => h.fp).filter(Boolean))];
+        for (const h of arr) if (!h.p) { h.p = ps; mig = true; }
+      }
+    }
+    if (mig) { histSaveSoon(); console.log('[hist] M-A 迁移：存量条目已回填参与设备指纹集'); }
     const cut = Date.now() - 30 * 864e5; let ch = false;
     for (const [k, v] of hist) if (v[v.length - 1].ts < cut) { hist.delete(k); ch = true; }
     if (ch) histSaveSoon();
