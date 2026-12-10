@@ -211,6 +211,7 @@ const I18N = {
     lobbyTitle: '开始视频通话', lobbySub: '输入房间号，把邀请链接发给对方即可连接',
     nameLabel: '昵称', namePh: '你的昵称', roomLabel: '房间号', roomPh: '例如 MEET-123',
     passLabel: '访问密码', passPh: '请输入访问密码', badPass: '密码错误',
+    capTitle: '安全验证', capHint: '按住滑块，拖动拼图对准背景缺口后松开', capCancel: '取消', capFail: '没对准，已换新题，再试一次',
     connectedPoll: '已连接（兼容模式）', connFail: '无法连接服务器', fullMsg: '当前在线人数已满（私人服务），请稍后再试',
     camLabel: '摄像头', micLabel: '麦克风',
     qualityLabel: '画质', qSmooth: '流畅（省流量）', qStd: '标准 720P', qHd: '高清 1080P',
@@ -237,6 +238,7 @@ const I18N = {
     lobbyTitle: 'Mulai Panggilan Video', lobbySub: 'Masukkan nomor ruang, kirim tautan undangan ke lawan bicara untuk terhubung',
     nameLabel: 'Nama', namePh: 'Nama kamu', roomLabel: 'Nomor Ruang', roomPh: 'Misalnya MEET-123',
     passLabel: 'Kata Sandi', passPh: 'Masukkan kata sandi', badPass: 'Kata sandi salah',
+    capTitle: 'Verifikasi keamanan', capHint: 'Seret potongan puzzle agar pas dengan celah latar, lalu lepas', capCancel: 'Batal', capFail: 'Belum pas — tantangan baru, coba lagi',
     connectedPoll: 'Terhubung (mode kompatibel)', connFail: 'Tidak dapat terhubung ke server', fullMsg: 'Layanan sedang penuh (penggunaan pribadi), coba lagi nanti',
     camLabel: 'Kamera', micLabel: 'Mikrofon',
     qualityLabel: 'Kualitas', qSmooth: 'Lancar (hemat kuota)', qStd: 'Standar 720P', qHd: 'HD 1080P',
@@ -263,6 +265,7 @@ const I18N = {
     lobbyTitle: 'Start a Video Call', lobbySub: 'Enter a room number and send the invite link to the other person',
     nameLabel: 'Nickname', namePh: 'Your nickname', roomLabel: 'Room Number', roomPh: 'e.g. MEET-123',
     passLabel: 'Passcode', passPh: 'Enter passcode', badPass: 'Wrong passcode',
+    capTitle: 'Security check', capHint: 'Drag the puzzle piece to align with the gap, then release', capCancel: 'Cancel', capFail: 'Not aligned — new challenge, try again',
     connectedPoll: 'Connected (compat mode)', connFail: 'Cannot reach server', fullMsg: 'Service is at capacity (private use), try again later',
     camLabel: 'Camera', micLabel: 'Microphone',
     qualityLabel: 'Quality', qSmooth: 'Smooth (saves data)', qStd: 'Standard 720P', qHd: 'HD 1080P',
@@ -289,6 +292,7 @@ const I18N = {
     lobbyTitle: 'Bắt đầu gọi video', lobbySub: 'Nhập số phòng rồi gửi link mời cho người kia là kết nối',
     nameLabel: 'Biệt danh', namePh: 'Biệt danh của bạn', roomLabel: 'Số phòng', roomPh: 'VD: MEET-123',
     passLabel: 'Mật khẩu', passPh: 'Nhập mật khẩu', badPass: 'Sai mật khẩu',
+    capTitle: 'Xác minh an toàn', capHint: 'Kéo mảnh ghép khớp với lỗ hổng rồi thả ra', capCancel: 'Hủy', capFail: 'Chưa khớp — câu mới, thử lại',
     connectedPoll: 'Đã kết nối (tương thích)', connFail: 'Không kết nối được máy chủ', fullMsg: 'Dịch vụ đã đủ người (dùng riêng), vui lòng thử lại sau',
     camLabel: 'Camera', micLabel: 'Micro',
     qualityLabel: 'Chất lượng', qSmooth: 'Mượt (tiết kiệm data)', qStd: 'Tiêu chuẩn 720P', qHd: 'HD 1080P',
@@ -824,6 +828,60 @@ async function join() {
 
 let mediaReady = null;
 
+// ---------- 滑块验证码（12-10 业主定：1 分钟错 6 次口令→拉黑 1 小时，过码立即解锁；服务端出题验位见 /api/captcha） ----------
+let capToken = ''; // 过码令牌（HMAC 绑 IP、30 分钟），随 join 的 ctk 字段上送；sessionStorage 让同标签页刷新/轮询重试仍带着
+try { capToken = sessionStorage.getItem('vc-ctk') || ''; } catch {}
+function runCaptcha() {
+  return new Promise((resolve, reject) => {
+    const ov = document.createElement('div');
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:10000;display:flex;align-items:center;justify-content:center';
+    ov.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px 16px;width:min(360px,92vw);color:#222;text-align:center;box-shadow:0 8px 40px rgba(0,0,0,.4)">' +
+      '<div style="font-weight:700;font-size:16px;margin-bottom:12px">' + esc(t('capTitle')) + '</div>' +
+      '<div class="capStage" style="position:relative;width:320px;max-width:100%;height:140px;margin:0 auto;border-radius:8px;overflow:hidden;user-select:none;touch-action:none;background:#ddd">' +
+      '<div class="capBg" style="position:absolute;inset:0"></div>' +
+      '<div class="capPiece" style="position:absolute;left:0;top:0;width:40px;height:40px;cursor:grab;filter:drop-shadow(0 2px 5px rgba(0,0,0,.55))"></div></div>' +
+      '<div style="font-size:12px;color:#888;margin-top:10px">' + esc(t('capHint')) + '</div>' +
+      '<div style="margin-top:12px"><button class="capClose" style="background:none;border:1px solid #bbb;border-radius:8px;padding:6px 18px;color:#666;font-size:14px">' + esc(t('capCancel')) + '</button></div></div>';
+    document.body.appendChild(ov);
+    const bgEl = ov.querySelector('.capBg'), pieceEl = ov.querySelector('.capPiece'), stageEl = ov.querySelector('.capStage');
+    let ch = null, dead = false;
+    const load = () => fetch('api/captcha', { cache: 'no-store' }).then((r) => r.json()).then((j) => {
+      if (dead || !j || !j.id) return;
+      ch = j;
+      bgEl.innerHTML = j.bg; pieceEl.innerHTML = j.piece;
+      pieceEl.style.top = (j.y - 20) + 'px'; pieceEl.style.left = '0px';
+    }).catch(() => {});
+    load();
+    let dragging = false, sx = 0, x = 0, pts = 0, t0 = 0;
+    pieceEl.addEventListener('pointerdown', (e) => { dragging = true; sx = e.clientX - x; pts = 0; t0 = Date.now(); try { pieceEl.setPointerCapture(e.pointerId); } catch {} pieceEl.style.cursor = 'grabbing'; e.preventDefault(); });
+    pieceEl.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const max = (stageEl.clientWidth || 320) - 40;
+      x = Math.max(0, Math.min(max, e.clientX - sx)); pts++;
+      pieceEl.style.left = x + 'px';
+    });
+    const finish = () => {
+      if (!dragging) return;
+      dragging = false; pieceEl.style.cursor = 'grab';
+      if (!ch) return;
+      fetch('api/captcha', { method: 'POST', body: JSON.stringify({ id: ch.id, x: Math.round(x), track: { pts, dur: Date.now() - t0 } }) })
+        .then((r) => r.json())
+        .then((j) => {
+          if (dead) return;
+          if (j.ok) {
+            dead = true; ov.remove();
+            capToken = j.token; try { sessionStorage.setItem('vc-ctk', j.token); } catch {}
+            resolve(j.token);
+          } else { toastMsg(t('capFail'), true); x = 0; load(); }
+        })
+        .catch(() => { if (!dead) { toastMsg(t('capFail'), true); load(); } });
+    };
+    pieceEl.addEventListener('pointerup', finish);
+    pieceEl.addEventListener('pointercancel', finish);
+    ov.querySelector('.capClose').onclick = () => { dead = true; ov.remove(); reject(new Error('cancel')); };
+  });
+}
+
 function joinFail(err) {
   if (err === 'badpass') toastMsg(t('badPass'), true);
   else if (err === 'full') toastMsg(t('fullMsg'), true);
@@ -940,10 +998,13 @@ async function startPoll() {
   setStatus('warn', 'stConnecting');
   let j;
   try {
-    const r = await fetch('api/poll?action=join', { method: 'POST', body: JSON.stringify({ room, name: myName, password: myPass, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken }) });
+    const r = await fetch('api/poll?action=join', { method: 'POST', body: JSON.stringify({ room, name: myName, password: myPass, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken, ctk: capToken }) });
     j = await r.json();
   } catch { joinFail('conn'); return; }
-  if (!j.ok) { joinFail(j.error === 'badpass' ? 'badpass' : j.error === 'full' ? 'full' : 'conn'); return; }
+  if (!j.ok) {
+    if (j.error === 'captcha') { runCaptcha().then(() => startPoll()).catch(() => joinFail('none')); return; } // 拉黑中→弹滑块，过码后自动重试进房
+    joinFail(j.error === 'badpass' ? 'badpass' : j.error === 'full' ? 'full' : 'conn'); return;
+  }
   selfId = j.clientId;
   selfStk = j.stk || ''; selfNtk = j.ntk || '';
   talkLoadHist(j.hist); // 云端历史优先（在 enterRoom 的本地兜底之前置位）
@@ -999,7 +1060,7 @@ async function pollLoop() {
 async function enterRoom(existingPeers) {
   localStorage.setItem('vc-pass', myPass);
   await mediaReady; // 摄像头/麦克风——通常早已就绪；慢的时候也只影响"对方看到你的画面"，不阻塞界面
-  if (transport.mode === 'ws') sendSignal({ type: 'join', room, name: myName, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken });
+  if (transport.mode === 'ws') sendSignal({ type: 'join', room, name: myName, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken, ctk: capToken });
   if (!callTimer) startCallTimer(); // 重连时不重置通话计时
   updateCount();
   talkRestore(); // 恢复本设备在此房间的历史对话（localStorage，按设备指纹+站点+房间隔离）
@@ -1022,6 +1083,11 @@ async function handleSignal(msg) {
       enterRoom();
       break;
     case 'auth-fail':
+      if (msg.error === 'captcha') { // IP 因错口令被拉黑：弹滑块，过码后在同一连接重试 join（不关 ws）
+        runCaptcha().then(() => sendSignal({ type: 'join', room, name: myName, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken, ctk: capToken }))
+          .catch(() => { if (ws) { ws.onclose = null; ws.close(); ws = null; } $('#joinBtn').disabled = false; setStatus('', 'stIdle'); });
+        return;
+      }
       toastMsg(msg.error === 'full' ? t('fullMsg') : t('badPass'), true);
       if (ws) { ws.onclose = null; ws.close(); ws = null; }
       $('#joinBtn').disabled = false;
