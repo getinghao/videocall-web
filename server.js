@@ -146,7 +146,7 @@ function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
   {
     const myKey = member.fp || ('id:' + clientId); // 房主只认设备指纹（换昵称重进仍是房主）；无指纹的旧客户端退回 clientId（不会误配他人）
     let meta = roomMeta.get(room);
-    if (!meta) { meta = { hostId: clientId, hostKey: myKey, goneAt: 0, timer: null, bornAt: Date.now() }; roomMeta.set(room, meta); member.isHost = true; }
+    if (!meta) { meta = { hostId: clientId, hostKey: myKey, goneAt: 0, timer: null, bornAt: Date.now() }; roomMeta.set(room, meta); member.isHost = true; bridgeSend({ t: 'host-claim', room, hostKey: myKey, bornAt: meta.bornAt }); } // 12-10 修复：本机选出房主立刻桥报对端——否则访客经分享链接进对端机时会被对端误选成"房主"，其退出触发假 host-left
     else if (meta.goneAt && myKey === meta.hostKey) { // 房主回来了
       meta.hostId = clientId; meta.goneAt = 0; if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
       member.isHost = true;
@@ -265,6 +265,7 @@ setInterval(async () => {
 // 房间最大存活扫描（12-10 防攻击）：每 30s 检查，实例年龄超 ROOM_MAX_MS → 强制解散（本机成员 + 跨机桥通知）
 setInterval(() => {
   const now = Date.now();
+  for (const [room, meta] of roomMeta) if (!rooms.has(room) && !meta.timer) roomMeta.delete(room); // 孤儿元数据回收（host-claim 建了记录但客人没来/走光）
   for (const [room, peers] of rooms) {
     const meta = roomMeta.get(room);
     if (!meta) continue;
@@ -303,9 +304,12 @@ function dropRemote(room, id, notify = true) {
   if (!peers.size) rooms.delete(room);
 }
 function bridgeResync() { // 链路建立后上报本地全部真实成员（两端各自调用，addRemote 幂等；resync 标记决定发起方规则）
-  for (const [room, peers] of rooms)
+  for (const [room, peers] of rooms) {
     for (const m of peers.values())
       if (isReal(m)) bridgeSend({ t: 'member-join', room, resync: true, member: { id: m.id, name: m.name, nuid: m.nuid } });
+    const meta = roomMeta.get(room); // 房主声明也补发（桥建立前已开房的情况，对端据此不再误选房主）
+    if (meta && meta.hostId) bridgeSend({ t: 'host-claim', room, hostKey: meta.hostKey, bornAt: meta.bornAt });
+  }
 }
 function bridgeDown() {
   if (bridge) { bridge = null; console.log('[bridge] down，清除远端代理成员'); }
@@ -394,6 +398,11 @@ function onBridgeMsg(raw) {
   } else if (m.t === 'host-event') { // 房主离开/返回/解散跨机转发：通知对端服务器的本地真实成员（房主在另一台时本机朋友也要收到）
     const ps = rooms.get(m.room);
     if (ps) for (const mm of ps.values()) if (isReal(mm)) memberSend(mm, { type: m.event, ms: m.ms, reason: m.reason });
+  } else if (m.t === 'host-claim') { // 对端已选出房主（12-10 修复跨机误选）：本机没记录→照抄（hostId=null 表示房主在对端机）；
+    // 本机也已选出本地房主→按 bornAt 先进房者胜，输家让位（此后其 leaveRoom 因 hostId 不匹配不再误发 host-left）
+    const meta = roomMeta.get(m.room);
+    if (!meta) roomMeta.set(m.room, { hostId: null, hostKey: m.hostKey, goneAt: 0, timer: null, bornAt: m.bornAt || Date.now() });
+    else if (meta.hostId && (m.bornAt || 0) < (meta.bornAt || 0)) { console.log(`[host-claim] ${m.room} 让位对端房主（其更早 ${meta.bornAt - m.bornAt}ms）`); if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; } meta.hostId = null; meta.hostKey = m.hostKey; meta.bornAt = m.bornAt; }
   } else if (m.t === 'deliver') {
     const dst = (rooms.get(m.room) || new Map()).get(m.to || (m.msg && m.msg.to));
     if (m.msg && m.msg.type === 'sub' && !m.msg.partial) histAdd(m.room, m.msg); // 云端历史：跨机定句在接收侧也记一条（同 mid 去重）
