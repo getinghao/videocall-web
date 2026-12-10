@@ -104,7 +104,10 @@ function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
   if (total >= MAX_ONLINE) {
     let reconnect = false;
     const nm = String(name || '').trim().slice(0, 24), fp2 = String(fp || '').slice(0, 40);
-    if (nm && nm !== '访客' && fp2) { outer: for (const ps of rooms.values()) for (const om of ps.values()) { if (om.name === nm && om.fp === fp2) { reconnect = true; break outer; } } }
+    // 12-10 容量闸豁免修复（业主实测抓出：旧版扫所有房间→同名+同指纹连开新房每个都判"重连"放行，6 人闸被冲到 8）：
+    // 只查本次 join 的目标房间（与 dedupe 同域）——本房有同名旧连接时 dedupe 马上踢掉它，净增为 0，豁免才成立；
+    // 跨房同指纹=新人占名额。知道口令者也开不出第 MAX_ONLINE+1 个连接。
+    if (nm && nm !== '访客' && fp2) { const ps0 = rooms.get(room); if (ps0) for (const om of ps0.values()) { if (om.name === nm && om.fp === fp2) { reconnect = true; break; } } }
     if (!reconnect) { console.log(`[full] 拒绝进房 ${room} "${name}"（在线 ${total}）`); return { error: 'full' }; }
   }
   let peers = rooms.get(room);
