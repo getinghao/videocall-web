@@ -898,6 +898,18 @@ function handleAsr(room, member, msg) {
     if (member.iat) { member.iat.finish(''); member.iat = null; }
     return;
   }
+  // R2/M-D（12-10 业主定 2MB/分钟）：每成员音频块令牌桶——正常语流 VAD 门控下约 0.5~1MB/分钟，2MB 留 2~4 倍余量；
+  // 超限只丢块不杀会话（窗口翻过自动恢复字幕），进房者再也无法狂发 chunk 烧光当日讯飞额度（成本 DoS）。
+  // 计数用 base64 长度×3/4 估算解码后 PCM 字节，不另开 Buffer 解码（热路径省 CPU）。
+  if (msg.chunk) {
+    const now = Date.now();
+    if (!member.asrWin || now - member.asrWin > 60000) { member.asrWin = now; member.asrBytes = 0; member.asrDropLogged = false; }
+    member.asrBytes += Math.floor(msg.chunk.length * 3 / 4);
+    if (member.asrBytes > 2000000) {
+      if (!member.asrDropLogged) { member.asrDropLogged = true; console.log(`[asr-limit] ${room} ${member.name} 超 2MB/分钟，本窗口剩余音频块丢弃`); }
+      return;
+    }
+  }
   if (!member.iat) {
     if (!xfQuotaOk()) return;
     const MT = { zh: { code: 'cn', name: '中文' }, en: { code: 'en', name: '英文（English）' }, id: { code: 'id', name: '印尼语（Bahasa Indonesia）' }, vi: { code: 'vi', name: '越南语（Tiếng Việt）' } };
