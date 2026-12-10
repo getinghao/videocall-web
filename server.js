@@ -465,6 +465,29 @@ function rlHit(key, max, winMs) {
 }
 setInterval(() => { const now = Date.now(); for (const [k, a] of rl) if (now - a.t > 300000) rl.delete(k); }, 120000).unref();
 
+// ---------- 错口令阶梯拉黑（12-10 业主定）：按 IP 15 分钟滑窗累计错误，6 次拉 10 分钟 / 12 次拉 1 小时 / 24 次拉 24 小时。
+// 拉黑期内该 IP 一切进房尝试（含正确密码、邀请令牌）直接拒 error:'wait'——把"6 次/分钟冷却"升级成真拉黑，
+// 同时补上旧版 WS join 只计数不拦截的缺口。内存表，重启清零（自用场景可接受，重启=误伤解锁）。
+const BAN_STEPS = [[24, 86400000], [12, 3600000], [6, 600000]]; // [错误次数阈值, 拉黑毫秒]，从高到低判
+const badpassCnt = new Map(); // ip -> {n, t}（15 分钟滑窗）
+const ipBan = new Map(); // ip -> 解封时间戳
+function banCheck(ip) { const u = ipBan.get(ip); return !!u && u > Date.now(); }
+function banNote(ip) {
+  const now = Date.now();
+  let e = badpassCnt.get(ip);
+  if (!e || now - e.t > 900000) { e = { n: 0, t: now }; badpassCnt.set(ip, e); }
+  e.n++;
+  for (const [th, ms] of BAN_STEPS) {
+    if (e.n >= th) {
+      const until = now + ms;
+      if ((ipBan.get(ip) || 0) <= until) ipBan.set(ip, until);
+      console.log(`[ban] ${ip} 15 分钟内错口令 ${e.n} 次 → 拉黑 ${Math.round(ms / 60000)} 分钟`);
+      break;
+    }
+  }
+}
+setInterval(() => { const now = Date.now(); for (const [k, v] of ipBan) if (v <= now) ipBan.delete(k); for (const [k, e] of badpassCnt) if (now - e.t > 1800000) badpassCnt.delete(k); }, 300000).unref();
+
 async function handlePoll(req, res) {
   const u = new URL(req.url, 'http://x');
   const action = u.searchParams.get('action');
@@ -494,11 +517,12 @@ async function handlePoll(req, res) {
 
   if (action === 'join') {
     const ip = clientIp(req);
+    if (banCheck(ip)) return json({ ok: false, error: 'wait' }); // 错口令拉黑中：连正确密码也拒（12-10 阶梯拉黑）
     if (rlHit('join:' + ip, 12, 60000)) return json({ ok: false, error: 'wait' }); // 进房尝试限流（含爆破）：12 次/分钟
     let passOk = checkPass(body.room, body.password);
     if (!passOk && body.invite) { if (checkInvite(body.invite, roomKey(body.site, body.room))) passOk = true; } // 邀请令牌免密（无状态，跨机可验）
     if (!passOk) {
-      if (rlHit('badpass:' + ip, 6, 60000)) return json({ ok: false, error: 'wait' }); // 每分钟错 6 次口令即冷却（爆破弱口令的成本 ×∞）
+      banNote(ip); // 15 分钟滑窗累计，6/12/24 次 → 拉黑 10 分钟/1 小时/24 小时
       return json({ ok: false, error: 'badpass' });
     }
     const r = joinRoom('poll', { queue: [] }, body.room, body.name, body.lang, body.dst, body.site, body.fp, body.rtc);
@@ -1124,13 +1148,14 @@ function handleInvite(req, res, u) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   const ip = clientIp(req);
+  if (banCheck(ip)) { res.writeHead(429); return res.end('{"error":"wait"}'); } // 错口令拉黑中（邀请接口同样入口，12-10）
   if (rlHit('invite:' + ip, 20, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); }
   const site = u.searchParams.get('site') === 'en' ? 'en' : 'id';
   const roomRaw = String(u.searchParams.get('room') || '').trim().toUpperCase().slice(0, 12);
   const pass = String(u.searchParams.get('pass') || '');
   const rk = roomKey(site, roomRaw);
   if (!rk) { res.writeHead(400); return res.end('{"error":"noroom"}'); }
-  if (!checkPass(roomRaw, pass)) { rlHit('badpass:' + ip, 6, 60000); return res.end('{"error":"badpass"}'); }
+  if (!checkPass(roomRaw, pass)) { banNote(ip); return res.end('{"error":"badpass"}'); }
   const token = mintInvite(rk);
   if (!token) return res.end('{"error":"invite-disabled"}'); // R2/C2：未配 BRIDGE_SECRET 时明确拒绝（前端自动退回带密码链接）
   res.end(JSON.stringify({ token, expireIn: 3600 }));
@@ -1211,13 +1236,14 @@ wss.on('connection', (ws, req) => {
 
     if (msg.type === 'join') {
       if (ctx) return; // 一个连接只能加入一次
+      if (banCheck(ws._ip)) { ws.send(JSON.stringify({ type: 'auth-fail', error: 'wait' })); return; } // 错口令拉黑中（旧版 WS 只计数不拦截的缺口一并补上）
       if (rlHit('join:' + ws._ip, 12, 60000)) { ws.send(JSON.stringify({ type: 'auth-fail', error: 'wait' })); return; }
       // 密码或有效邀请令牌二选一（令牌无状态自校验、1 小时失效、绑定房间，跨机可验）
       let passOk = checkPass(msg.room, ws._pass);
       if (!passOk && msg.invite) {
         if (checkInvite(msg.invite, roomKey(msg.site, msg.room))) passOk = true;
       }
-      if (!passOk) { rlHit('badpass:' + ws._ip, 6, 60000); ws.send(JSON.stringify({ type: 'auth-fail' })); return; }
+      if (!passOk) { banNote(ws._ip); ws.send(JSON.stringify({ type: 'auth-fail' })); return; }
       const r = joinRoom('ws', { ws }, msg.room, msg.name, msg.lang, msg.dst, msg.site, msg.fp, msg.rtc);
       if (r.error) { ws.send(JSON.stringify({ type: 'auth-fail', error: r.error })); return; }
       ctx = { room: r.room, clientId: r.clientId, member: r.member };
