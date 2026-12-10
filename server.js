@@ -17,7 +17,7 @@ const MAX_ONLINE = parseInt(process.env.VC_MAX_ONLINE || '6', 10); // 自用服�
 function checkPass(roomName, pass) {
   const room = String(roomName || '').trim().toUpperCase().slice(0, 12);
   const expect = Object.prototype.hasOwnProperty.call(ROOM_PASS, room) ? ROOM_PASS[room] : PASSWORD;
-  return !expect || String(pass || '') === expect;
+  return !expect || safeEq(pass || '', expect); // R2/M-B：常数时间比较
 }
 const ROOT = path.join(__dirname, 'public');
 const MIME = {
@@ -58,8 +58,12 @@ function roomKey(site, roomName) {
 // token = base64url(房间键 . 过期毫秒 . HMAC(BRIDGE_SECRET))，两台服务器用同一个 BRIDGE_SECRET 签名，
 // 谁铸的令牌对方都能验（分享链接固定走新加坡机、房主可能在上海机，必须跨机可验，故不能用单机内存 Map）。
 // 令牌只证明"授权进这个房间"，不含也不暴露密码。1 小时内可重复用。
-const INVITE_SECRET = process.env.BRIDGE_SECRET || 'invite-dev-secret';
+// R2/C2 修复（12-10）：去掉 'invite-dev-secret' 源码公开兜底——漏配 BRIDGE_SECRET 时旧逻辑等于任何人可伪造免密令牌。
+// 现在缺失即禁用邀请功能（铸票返回 null、验票恒 false），宁缺勿漏。
+const INVITE_SECRET = process.env.BRIDGE_SECRET || '';
+if (!INVITE_SECRET) console.warn('[SECURITY] BRIDGE_SECRET 未配置：邀请令牌功能已禁用');
 function mintInvite(rk) {
+  if (!INVITE_SECRET) return null;
   const exp = Date.now() + 3600000;
   const payload = rk + '.' + exp;
   const sig = crypto.createHmac('sha256', INVITE_SECRET).update(payload).digest('hex').slice(0, 32);
@@ -67,14 +71,20 @@ function mintInvite(rk) {
 }
 function checkInvite(token, rk) {
   try {
+    if (!INVITE_SECRET) return false;
     const parts = Buffer.from(String(token), 'base64url').toString('utf8').split('.');
     if (parts.length !== 3) return false;
     const [prk, pexp, psig] = parts;
     const exp = parseInt(pexp, 10);
     if (!exp || Date.now() > exp || prk !== rk) return false;
     const sig = crypto.createHmac('sha256', INVITE_SECRET).update(prk + '.' + pexp).digest('hex').slice(0, 32);
-    return sig === psig;
+    return safeEq(sig, psig); // R2/M-B：常数时间比较
   } catch { return false; }
+}
+// R2/M-B 修复（12-10）：口令/HMAC 改常数时间比较（先判长度——长度泄漏可接受，逐字节提前返回不可）
+function safeEq(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 // 房主机制（2026-12-09）：每房间第一个进房者=房主；房主离开且房内还有其他人 → 通知客人 + 2 分钟解散定时器；
 // 房主按 昵称+指纹 认出重进则取消；超时 → 通知所有客人"房主已离开"并解散房间。
@@ -386,14 +396,20 @@ bridgeDial();
 function readBody(req) {
   return new Promise((resolve) => {
     let b = '';
-    req.on('data', (c) => { b += c; if (b.length > 1e5) req.destroy(); });
+    req.on('data', (c) => { b += c; if (b.length > 1e5) { resolve(null); req.destroy(); } }); // R2/M-C：超限先 resolve 再掐（旧版悬挂到 socket 关闭，且调用方收 502 而非 400）
     req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve(null); } });
   });
 }
 
 // ---------- 安全限流（2026-12-07 渗透测试 H3/M1/M4）：按 IP 滑窗计数 ----------
 function clientIp(req) {
-  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  // R2/C1 修复（12-10 源码审计）：旧版取 XFF 第一段——两台 nginx 均为追加式（$proxy_add_x_forwarded_for），
+  // 第一段是客户端自带值 → 每请求伪造即可绕过全部 IP 限流（join 爆破冷却/invite/volc/ntk/log 全架空）。
+  // 两台均已配 X-Real-IP=$remote_addr（proxy_set_header 覆盖式，客户端注入值被替换掉）→ 优先信它；
+  // 退回 XFF 最后一段（nginx 追加的真实对端 IP）；最后 socket。
+  const xri = String(req.headers['x-real-ip'] || '').trim();
+  if (xri) return xri;
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim();
   return xf || req.socket.remoteAddress || '?';
 }
 const rl = new Map(); // key -> {n, t}
@@ -1061,6 +1077,7 @@ function handleInvite(req, res, u) {
   if (!rk) { res.writeHead(400); return res.end('{"error":"noroom"}'); }
   if (!checkPass(roomRaw, pass)) { rlHit('badpass:' + ip, 6, 60000); return res.end('{"error":"badpass"}'); }
   const token = mintInvite(rk);
+  if (!token) return res.end('{"error":"invite-disabled"}'); // R2/C2：未配 BRIDGE_SECRET 时明确拒绝（前端自动退回带密码链接）
   res.end(JSON.stringify({ token, expireIn: 3600 }));
 }
 
@@ -1091,7 +1108,7 @@ const server = http.createServer((req, res) => {
   if (p === '/' || p === '/en' || p === '/en/') p = '/index.html'; // /video/en = 英文站入口（前端按路径切英文 UI）
   if (p.startsWith('/en/')) p = p.slice(3); // 英文站相对路径资源（nertc SDK/wasm）落回同一 public 根：/en/nertc/x → /nertc/x（2026-12-06 修复：此前 404 导致英文站从未加载 NERTC）
   const file = path.join(ROOT, path.normalize(p));
-  if (!file.startsWith(ROOT)) { res.writeHead(403); return res.end('Forbidden'); }
+  if (file !== ROOT && !file.startsWith(ROOT + path.sep)) { res.writeHead(403); return res.end('Forbidden'); } // R2/L-B：加 path.sep，堵 publicXXX 同前缀兄弟目录
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404); return res.end('Not Found'); }
     // SDK/wasm/js 文件名带版本号，缓存 30 天省掉每次 1.25MB 重下；index.html 仍 no-cache（前端 /api/version 轮询 mtime 自动刷新）
