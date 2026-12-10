@@ -344,6 +344,16 @@ let nertcClient = null, nertcStream = null, myNuid = 0, nertcMode = false;
 let nertcCfg = null, nertcStarting = false, nertcDropTimer = null;
 let volcCfg = null, volcEngine = null, volcMode = false;
 let soloOut = false; // 12-10 软退频：对端全走→只 leaveRoom 停计费，引擎/采集保活（预览不黑）；重进走 volcRejoin；stopNertc 硬清理时复位
+let pendingSoloLeave = false; // 12-10 优化：软退频撞上"正在入房中"时不打断 joinRoom（打断=引擎报废重建，慢~1s），挂起等入房完成立即补退
+function maybeDeferredSoloLeave() { // startVolc/volcRejoin 成功尾部调用
+  if (!pendingSoloLeave) return;
+  pendingSoloLeave = false;
+  if (peers.size > 0) { reportError('volc-defer-leave-cancelled(对端已回)'); return; } // 对端已回来，不用退了
+  soloOut = true;
+  try { volcEngine && volcEngine.leaveRoom(); } catch {}
+  if (nertcIdleTimer) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; }
+  reportError('volc-defer-solo-leave');
+}
 const nuidMap = new Map(); // SFU 数字 uid -> 成员 id
 function nertcActive() { return nertcMode || volcMode; }
 function rtcJoined() { return !!(nertcClient || volcEngine); }
@@ -407,10 +417,11 @@ function nertcSoloLeave() { // 对端全走/信令失联 → 退频道停止计�
   if (!rtcJoined() || soloOut) return;
   reportError('rtc-solo-leave');
   if (volcEngine) {
-    // 12-10 二修（业主真机："挂断后短暂黑屏再出预览"）：火山内部采集下 stopNertc 会连相机/麦一起停，
+    // 12-10 二修（业主真机："挂断后短暂黑屏再出预览"）：火山内部采集下 stopNertc 连相机/麦一起停，
     // 重采也有 ~1s 闪烁。改软退频——只 leaveRoom 停计费，引擎与采集保活：本端保持"等待朋友进入"的
     // 预览画面零中断；对端回来 volcRejoin 原引擎重进（比全量重建快且无黑屏）。挂断/断线重连/关页仍走
     // stopNertc 硬清理释放设备；离频道期间停计费看门狗（无费可停），重进时 nertcArmIdle 重新武装。
+    if (nertcStarting) { pendingSoloLeave = true; reportError('rtc-solo-leave-deferred'); return; } // 正在入房中：别打断，完成后补退（见 maybeDeferredSoloLeave）
     soloOut = true;
     try { volcEngine.leaveRoom(); } catch {}
     if (nertcIdleTimer) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; }
@@ -599,7 +610,7 @@ function stopNertc() {
   try { if (volcEngine) { volcEngine.stopAudioCapture(); volcEngine.stopVideoCapture(); } } catch {}
   try { volcEngine && volcEngine.leaveRoom(); } catch {}
   try { volcEngine && VERTC.destroyEngine(volcEngine); } catch {}
-  volcEngine = null; volcMode = false; soloOut = false; // 硬清理=软退频状态终结
+  volcEngine = null; volcMode = false; soloOut = false; pendingSoloLeave = false; // 硬清理=软退频/挂起补退状态全终结
 }
 // ---------- 火山引擎 RTC（2026-12-07 准备，joined 带 rtc.engine=volc 才启用；默认线上仍是 NERTC） ----------
 // 与 NERTC 的关键差异：Web SDK 不支持注入外部轨道（startVideoCapture 只收 deviceId），
@@ -681,12 +692,13 @@ async function startVolc(cfg) {
     await volcEngine.publishStream(VERTC.MediaType ? VERTC.MediaType.AUDIO_AND_VIDEO : 'audio_and_video');
     volcMode = true;
     reportError('volc-live room=' + tj.room + ' uid=' + tj.uid + ' cam=' + !!camTrack + ' mic=' + !!micTrack);
+    maybeDeferredSoloLeave(); // 入房期间对端走了又没打断成功→现在补软退（引擎留热）
   } catch (e) {
     // 12-10 修复（真机抓出"双方都在房却互相看不见"）：这里绝不能清 volcMode——它表示"本通话走火山引擎"，
     // 不是"已连接"。清了之后 maybeStartNertc 的 (volcMode && volcCfg && !volcEngine) 永假，对端回来也再不重连。
     // 触发场景：对端进房后几秒内离开 → 软退频 leaveRoom 打断进行中的 joinRoom（报 leave_room）→ 进本 catch。
     try { if (volcEngine) VERTC.destroyEngine(volcEngine); } catch {} // 半途引擎销毁，防双引擎泄漏
-    volcEngine = null; soloOut = false;
+    volcEngine = null; soloOut = false; pendingSoloLeave = false;
     const em = (e && e.message) || JSON.stringify(e);
     reportError('volc: ' + em);
     if (!/leave_room/.test(em)) toastMsg('音视频中转连接失败，请挂断后重试', true); // leave_room=对端瞬离的良性打断，等对端回来自动重连，不打扰用户
@@ -701,6 +713,7 @@ async function volcRejoin() {
   soloOut = false;
   await volcEngine.publishStream(VERTC.MediaType ? VERTC.MediaType.AUDIO_AND_VIDEO : 'audio_and_video');
   reportError('volc-rejoin room=' + tj.room + ' uid=' + tj.uid);
+  maybeDeferredSoloLeave(); // 重进期间对端又走了→补软退
 }
 let localStream = null, camTrack = null, micTrack = null;
 let micOn = true, camOn = true;
