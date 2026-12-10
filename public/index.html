@@ -682,9 +682,14 @@ async function startVolc(cfg) {
     volcMode = true;
     reportError('volc-live room=' + tj.room + ' uid=' + tj.uid + ' cam=' + !!camTrack + ' mic=' + !!micTrack);
   } catch (e) {
-    volcEngine = null; volcMode = false; soloOut = false;
-    reportError('volc: ' + ((e && e.message) || JSON.stringify(e)));
-    toastMsg('音视频中转连接失败，请挂断后重试', true);
+    // 12-10 修复（真机抓出"双方都在房却互相看不见"）：这里绝不能清 volcMode——它表示"本通话走火山引擎"，
+    // 不是"已连接"。清了之后 maybeStartNertc 的 (volcMode && volcCfg && !volcEngine) 永假，对端回来也再不重连。
+    // 触发场景：对端进房后几秒内离开 → 软退频 leaveRoom 打断进行中的 joinRoom（报 leave_room）→ 进本 catch。
+    try { if (volcEngine) VERTC.destroyEngine(volcEngine); } catch {} // 半途引擎销毁，防双引擎泄漏
+    volcEngine = null; soloOut = false;
+    const em = (e && e.message) || JSON.stringify(e);
+    reportError('volc: ' + em);
+    if (!/leave_room/.test(em)) toastMsg('音视频中转连接失败，请挂断后重试', true); // leave_room=对端瞬离的良性打断，等对端回来自动重连，不打扰用户
   }
 }
 // 软退频后重进（12-10）：引擎与采集都活着，只需新 token 重 join + 重 publish——预览零中断、无黑屏
