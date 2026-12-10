@@ -52,10 +52,6 @@ button{cursor:pointer;border:none;border-radius:10px;font-size:14px;font-family:
 body.incall header{display:none}
 #stage{position:absolute;inset:0;display:none}
 #grid{position:absolute;inset:0;display:grid;gap:2px;padding:0;overflow:auto;background:#000;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));grid-auto-rows:minmax(240px,1fr)}
-  /* 单人等待浮层（12-10 业主定：进房/对方挂断后显示"预览+等待朋友进入"）：盖在自预览上，不挡按钮 */
-  #waitHint{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);background:rgba(0,0,0,.62);color:#fff;padding:12px 22px;border-radius:22px;font-size:15px;display:none;pointer-events:none;z-index:5;backdrop-filter:blur(4px);text-align:center;max-width:86%}
-  #waitHint .spin{display:inline-block;animation:capSpin 1.6s linear infinite;margin-right:8px}
-  @keyframes capSpin{to{transform:rotate(360deg)}}
 .cell{position:relative;background:#000;overflow:hidden;min-height:0;display:flex;align-items:center;justify-content:center}
 .cell video{width:100%;height:100%;object-fit:cover;background:#000}
 .cell .tag{position:absolute;left:10px;bottom:calc(116px + env(safe-area-inset-bottom));background:#000a;border-radius:6px;padding:2px 8px;font-size:12px;display:flex;align-items:center;gap:6px;backdrop-filter:blur(4px)}
@@ -188,7 +184,6 @@ body.incall header{display:none}
       <div id="callStatus"><span class="dot" id="callDot"></span><span class="st"></span></div>
     </div>
     <div id="grid"></div>
-    <div id="waitHint"><span class="spin">⏳</span><span data-i18n="waitPeer">等待朋友进入视频通话…</span></div>
     <div id="talk"></div>
     <div id="controls">
       <button class="ctrl" id="micBtn" data-i18n-title="micTitle" title="麦克风" onclick="toggleMic()"><span class="ic">🎤</span><span class="lb" data-i18n="lbMic">麦克风</span></button>
@@ -1307,10 +1302,18 @@ grid.addEventListener('click', (e) => {
   if ((!selfMain && isLocal) || (selfMain && !isLocal)) { selfMain = !selfMain; applyMainView(); }
 });
 function updateCount() {
-  grid.classList.toggle('solo', peers.size === 0);
-  // 单人等待浮层（12-10 业主定）：通话中且房里没别人就显示"等待朋友进入视频通话…"（刚进房、对方挂断后通用）
-  const wh = $('#waitHint');
-  if (wh) wh.style.display = document.body.classList.contains('incall') && peers.size === 0 ? 'block' : 'none';
+  // 单人等待界面（12-10 业主截图定案）：通话中无对端 → 插入"等待占位格"当主画面（大头像+等待文案），
+  // 自己预览自动缩成右上角小窗（复用既有 PiP 布局：不加 .solo 即可）；对方进房即移除。
+  const alone = peers.size === 0;
+  const incall = document.body.classList.contains('incall');
+  const wc = grid.querySelector('.cell[data-id="wait"]');
+  if (alone && incall && !wc) {
+    const cell = document.createElement('div');
+    cell.className = 'cell'; cell.dataset.id = 'wait'; cell.dataset.name = t('guestName');
+    cell.innerHTML = '<div class="placeholder" style="display:flex"><div class="avatar">👤</div><span>' + esc(t('waitPeer')) + '</span></div><div class="tag"><span class="dot"></span>' + esc(t('guestName')) + '</div>';
+    grid.appendChild(cell);
+  } else if ((!alone || !incall) && wc) wc.remove();
+  grid.classList.toggle('solo', alone && !incall);
   applyMainView();
   const names = [...peers.values()].map(p => p.name);
   $('#callName').textContent = names.length === 0 ? t('inCall') : names.length === 1 ? names[0] : names[0] + ' +' + (names.length - 1);
