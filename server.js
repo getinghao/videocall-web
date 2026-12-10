@@ -465,28 +465,85 @@ function rlHit(key, max, winMs) {
 }
 setInterval(() => { const now = Date.now(); for (const [k, a] of rl) if (now - a.t > 300000) rl.delete(k); }, 120000).unref();
 
-// ---------- 错口令阶梯拉黑（12-10 业主定）：按 IP 15 分钟滑窗累计错误，6 次拉 10 分钟 / 12 次拉 1 小时 / 24 次拉 24 小时。
-// 拉黑期内该 IP 一切进房尝试（含正确密码、邀请令牌）直接拒 error:'wait'——把"6 次/分钟冷却"升级成真拉黑，
-// 同时补上旧版 WS join 只计数不拦截的缺口。内存表，重启清零（自用场景可接受，重启=误伤解锁）。
-const BAN_STEPS = [[24, 86400000], [12, 3600000], [6, 600000]]; // [错误次数阈值, 拉黑毫秒]，从高到低判
-const badpassCnt = new Map(); // ip -> {n, t}（15 分钟滑窗）
+// ---------- 错口令拉黑 + 滑块验证码（12-10 业主定案：1 分钟错 6 次 → 拉黑 1 小时；滑块通过立即解封） ----------
+// 拉黑期内该 IP 一切进房尝试（含正确密码、邀请令牌）返回 error:'captcha' → 前端弹自研滑块；
+// 过码拿令牌（HMAC 绑 IP、30 分钟）随 join 重发 → 解封放行。内存表，重启清零（误伤解锁=重启）。
+const BAN_WINDOW_MS = 60000, BAN_THRESHOLD = 6, BAN_MS = 3600000;
+const badpassCnt = new Map(); // ip -> {n, t}（1 分钟滑窗）
 const ipBan = new Map(); // ip -> 解封时间戳
 function banCheck(ip) { const u = ipBan.get(ip); return !!u && u > Date.now(); }
 function banNote(ip) {
   const now = Date.now();
   let e = badpassCnt.get(ip);
-  if (!e || now - e.t > 900000) { e = { n: 0, t: now }; badpassCnt.set(ip, e); }
+  if (!e || now - e.t > BAN_WINDOW_MS) { e = { n: 0, t: now }; badpassCnt.set(ip, e); }
   e.n++;
-  for (const [th, ms] of BAN_STEPS) {
-    if (e.n >= th) {
-      const until = now + ms;
-      if ((ipBan.get(ip) || 0) <= until) ipBan.set(ip, until);
-      console.log(`[ban] ${ip} 15 分钟内错口令 ${e.n} 次 → 拉黑 ${Math.round(ms / 60000)} 分钟`);
-      break;
-    }
+  if (e.n >= BAN_THRESHOLD && !banCheck(ip)) {
+    ipBan.set(ip, now + BAN_MS);
+    console.log(`[ban] ${ip} 1 分钟内错口令 ${e.n} 次 → 拉黑 1 小时（滑块可提前解锁）`);
   }
 }
-setInterval(() => { const now = Date.now(); for (const [k, v] of ipBan) if (v <= now) ipBan.delete(k); for (const [k, e] of badpassCnt) if (now - e.t > 1800000) badpassCnt.delete(k); }, 300000).unref();
+setInterval(() => { const now = Date.now(); for (const [k, v] of ipBan) if (v <= now) ipBan.delete(k); for (const [k, e] of badpassCnt) if (now - e.t > 300000) badpassCnt.delete(k); }, 300000).unref();
+
+// 滑块验证码（自研零依赖）：服务端出随机缺口 SVG 题（缺口 x 为答案，不下发），客户端拖拼图对位提交 x+轨迹统计；
+// 校验=位置容差 ±8px + 答题耗时 ≥600ms + 轨迹采样 ≥6 点 + 题目一次性消费（失败也要重新出题，防重放/暴搜）。
+// 密钥：优先 BRIDGE_SECRET；未配则每次启动随机（令牌随重启失效，绝不用源码公开兜底值——同 C2 原则）。
+const CAP_SECRET = process.env.BRIDGE_SECRET || crypto.randomBytes(16).toString('hex');
+const capChallenges = new Map(); // id -> {x, y, t0, ip}
+function capIssue(req, res) {
+  const ip = clientIp(req);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (rlHit('capissue:' + ip, 5, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); }
+  const id = crypto.randomBytes(8).toString('hex');
+  const x = 90 + Math.floor(Math.random() * 181); // 缺口中心 x ∈ [90,270]（画布宽 320、拼图 40）
+  const y = 30 + Math.floor(Math.random() * 81);  // 缺口中心 y ∈ [30,110]（画布高 140）
+  capChallenges.set(id, { x, y, t0: Date.now(), ip });
+  const hue = Math.floor(Math.random() * 360);
+  let deco = '';
+  for (let i = 0; i < 7; i++) deco += `<circle cx="${(Math.random() * 320) | 0}" cy="${(Math.random() * 140) | 0}" r="${6 + ((Math.random() * 16) | 0)}" fill="hsl(${(Math.random() * 360) | 0},65%,60%,.35)"/>`;
+  const grad = `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue},70%,66%)"/><stop offset="1" stop-color="hsl(${(hue + 90) % 360},70%,44%)"/></linearGradient></defs>`;
+  const bg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="140">${grad}<rect width="320" height="140" fill="url(#g)"/>${deco}<rect x="${x - 20}" y="${y - 20}" width="40" height="40" rx="7" fill="rgba(0,0,0,.6)"/></svg>`;
+  const piece = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">${grad}<rect x="1" y="1" width="38" height="38" rx="7" fill="url(#g)" stroke="#fff" stroke-opacity=".9" stroke-width="1.5"/></svg>`;
+  res.end(JSON.stringify({ id, bg, piece, y, debug: process.env.CAPTCHA_DEBUG ? x : undefined }));
+}
+async function capSolve(req, res) {
+  const ip = clientIp(req);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (rlHit('capsolve:' + ip, 10, 60000)) { res.writeHead(429); return res.end('{"ok":false,"error":"wait"}'); }
+  const body = await readBody(req);
+  const c = body && capChallenges.get(String(body.id));
+  if (!c || c.ip !== ip) return res.end('{"ok":false,"error":"again"}');
+  capChallenges.delete(String(body.id)); // 一次性消费
+  const dur = Date.now() - c.t0;
+  const tr = body.track || {};
+  const okPos = Math.abs(Number(body.x) - (c.x - 20)) <= 8;
+  if (!okPos || dur < 600 || (tr.pts | 0) < 6) return res.end('{"ok":false,"error":"bad"}');
+  const exp = Date.now() + 1800000;
+  const sig = crypto.createHmac('sha256', CAP_SECRET).update(ip + '.' + exp).digest('hex').slice(0, 16);
+  ipBan.delete(ip); badpassCnt.delete(ip); // 过码=立即解封+清计数
+  console.log(`[ban] ${ip} 滑块验证通过，解封`);
+  res.end(JSON.stringify({ ok: true, token: Buffer.from(ip + '.' + exp + '.' + sig).toString('base64url') }));
+}
+function capOk(ip, token) {
+  if (!token) return false;
+  try {
+    const parts = Buffer.from(String(token), 'base64url').toString('utf8').split('.');
+    if (parts.length !== 3) return false;
+    const [tip, texp, tsig] = parts;
+    const exp = parseInt(texp, 10);
+    if (!exp || Date.now() > exp || tip !== ip) return false;
+    const sig = crypto.createHmac('sha256', CAP_SECRET).update(tip + '.' + texp).digest('hex').slice(0, 16);
+    return safeEq(sig, tsig);
+  } catch { return false; }
+}
+// join 前置闸门：没拉黑直接过；拉黑中但持有效过码令牌→放行（解封）；否则回 captcha 让前端弹滑块
+function banGate(ip, token) {
+  if (!banCheck(ip)) return '';
+  if (capOk(ip, token)) { ipBan.delete(ip); badpassCnt.delete(ip); return ''; }
+  return 'captcha';
+}
+setInterval(() => { const now = Date.now(); for (const [k, c] of capChallenges) if (now - c.t0 > 300000) capChallenges.delete(k); }, 120000).unref();
 
 async function handlePoll(req, res) {
   const u = new URL(req.url, 'http://x');
@@ -517,12 +574,12 @@ async function handlePoll(req, res) {
 
   if (action === 'join') {
     const ip = clientIp(req);
-    if (banCheck(ip)) return json({ ok: false, error: 'wait' }); // 错口令拉黑中：连正确密码也拒（12-10 阶梯拉黑）
+    const berr = banGate(ip, body.ctk); if (berr) return json({ ok: false, error: berr }); // 拉黑中：无有效过码令牌→captcha
     if (rlHit('join:' + ip, 12, 60000)) return json({ ok: false, error: 'wait' }); // 进房尝试限流（含爆破）：12 次/分钟
     let passOk = checkPass(body.room, body.password);
     if (!passOk && body.invite) { if (checkInvite(body.invite, roomKey(body.site, body.room))) passOk = true; } // 邀请令牌免密（无状态，跨机可验）
     if (!passOk) {
-      banNote(ip); // 15 分钟滑窗累计，6/12/24 次 → 拉黑 10 分钟/1 小时/24 小时
+      banNote(ip); // 1 分钟滑窗，错 6 次 → 拉黑 1 小时（滑块可提前解锁）
       return json({ ok: false, error: 'badpass' });
     }
     const r = joinRoom('poll', { queue: [] }, body.room, body.name, body.lang, body.dst, body.site, body.fp, body.rtc);
@@ -1148,7 +1205,7 @@ function handleInvite(req, res, u) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   const ip = clientIp(req);
-  if (banCheck(ip)) { res.writeHead(429); return res.end('{"error":"wait"}'); } // 错口令拉黑中（邀请接口同样入口，12-10）
+  const berr = banGate(ip, u.searchParams.get('ctk')); if (berr) { res.writeHead(429); return res.end(`{"error":"${berr}"}`); } // 拉黑中（邀请接口同样入口）
   if (rlHit('invite:' + ip, 20, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); }
   const site = u.searchParams.get('site') === 'en' ? 'en' : 'id';
   const roomRaw = String(u.searchParams.get('room') || '').trim().toUpperCase().slice(0, 12);
@@ -1179,6 +1236,7 @@ const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] === '/api/nertc/token') { handleNertcToken(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/volc/token') { handleVolcToken(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/invite') { handleInvite(req, res, new URL(req.url, 'http://x')); return; }
+  if (req.url.split('?')[0] === '/api/captcha') { if (req.method === 'POST') capSolve(req, res); else capIssue(req, res); return; } // 滑块验证码：GET 出题 / POST 验码
   if (req.url.split('?')[0] === '/api/version') { // 前端轮询：index.html 的 mtime，部署后旧页面自动刷新
     let v = 0; try { v = fs.statSync(path.join(ROOT, 'index.html')).mtimeMs; } catch {}
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -1235,15 +1293,15 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'join') {
-      if (ctx) return; // 一个连接只能加入一次
-      if (banCheck(ws._ip)) { ws.send(JSON.stringify({ type: 'auth-fail', error: 'wait' })); return; } // 错口令拉黑中（旧版 WS 只计数不拦截的缺口一并补上）
+      if (ctx) return; // 一个连接只能加入一次（join 失败不算加入，过码后可在同一连接重试）
+      const berr = banGate(ws._ip, msg.ctk); if (berr) { ws.send(JSON.stringify({ type: 'auth-fail', error: berr })); return; }
       if (rlHit('join:' + ws._ip, 12, 60000)) { ws.send(JSON.stringify({ type: 'auth-fail', error: 'wait' })); return; }
       // 密码或有效邀请令牌二选一（令牌无状态自校验、1 小时失效、绑定房间，跨机可验）
       let passOk = checkPass(msg.room, ws._pass);
       if (!passOk && msg.invite) {
         if (checkInvite(msg.invite, roomKey(msg.site, msg.room))) passOk = true;
       }
-      if (!passOk) { banNote(ws._ip); ws.send(JSON.stringify({ type: 'auth-fail' })); return; }
+      if (!passOk) { banNote(ws._ip); ws.send(JSON.stringify({ type: 'auth-fail', error: 'badpass' })); return; }
       const r = joinRoom('ws', { ws }, msg.room, msg.name, msg.lang, msg.dst, msg.site, msg.fp, msg.rtc);
       if (r.error) { ws.send(JSON.stringify({ type: 'auth-fail', error: r.error })); return; }
       ctx = { room: r.room, clientId: r.clientId, member: r.member };
