@@ -402,6 +402,10 @@ function nertcSoloLeave() { // 对端全走/信令失联 → 退频道停止计�
   stopNertc();
   if (volcCfg) volcMode = true;
   if (nertcCfg && window.NERTC) nertcMode = true;
+  // 12-10 修复（业主真机抓出"访客挂断后本端黑屏"）：火山是引擎内部采集，stopNertc 连摄像头/麦克风一起停，
+  // 等待对端回来的 60 秒里本端黑屏且字幕麦死。独退的目的只是离频道停计费，本地预览不该陪葬——
+  // 立即重采轨道恢复预览+字幕麦（对端回来 startVolc 会再切回引擎采集，ensureLiveTracks 自带死轨检测）。
+  ensureLiveTracks().catch(() => {});
 }
 // 计费看门狗（2026-12-07，账单 7460 分钟 vs 真实 278 分钟视频的根治）：
 // SFU 音频按"在房时长"计费——独自在频道、页面被系统冻结、重连后对方没回来，都会持续烧分钟。
