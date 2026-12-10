@@ -925,7 +925,17 @@ function connectWs() {
       enterRoom();
       return;
     }
-    if (x.type === 'auth-fail') { settled = true; clearTimeout(guard); joinFail(x.error === 'full' ? 'full' : 'badpass'); return; }
+    if (x.type === 'auth-fail') {
+      settled = true; clearTimeout(guard);
+      // 拉黑→滑块：auth-ok 已置好 transport（join 失败不算加入），过码后同连接直接重试 join（12-10 修复：
+      // 此前这里把 captcha 也当 badpass 吞了，handleSignal 的滑块分支成死代码——真机实测抓出）
+      if (x.error === 'captcha') {
+        runCaptcha().then(() => sendSignal({ type: 'join', room, name: myName, lang: myLang(), dst: myDst(), site: SITE, fp: DEVFP, rtc: RTC_PREF, invite: inviteToken, ctk: capToken }))
+          .catch(() => joinFail('none'));
+        return;
+      }
+      joinFail(x.error === 'full' ? 'full' : 'badpass'); return;
+    }
     handleSignal(x);
   };
   w.onclose = () => {
