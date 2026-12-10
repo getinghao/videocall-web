@@ -217,7 +217,7 @@ const I18N = {
     qualityLabel: '画质', qSmooth: '流畅（省流量）', qStd: '标准 720P', qHd: '高清 1080P',
     join: '加入通话', joining: '连接中…', hint: '首次加入需允许浏览器使用摄像头和麦克风',
     noRoom: '请输入房间号', noMedia: '无法访问摄像头/麦克风，将以仅接收模式加入',
-    waiting: '等待对方视频…', waitPeer: '等待朋友进入视频通话…', camOff: '摄像头已关闭', me: '我', meSuffix: '（我）',
+    waiting: '等待对方视频…', waitPeer: '等待对方接入视频', camOff: '摄像头已关闭', me: '我', meSuffix: '（我）',
     online: n => n + ' 人在线',
     noMic: '当前没有麦克风',
     copied: '邀请链接已复制', copyPrompt: '复制此链接发给对方：',
@@ -244,7 +244,7 @@ const I18N = {
     qualityLabel: 'Kualitas', qSmooth: 'Lancar (hemat kuota)', qStd: 'Standar 720P', qHd: 'HD 1080P',
     join: 'Gabung Panggilan', joining: 'Menghubungkan…', hint: 'Izinkan browser mengakses kamera dan mikrofon saat pertama kali bergabung',
     noRoom: 'Masukkan nomor ruang', noMedia: 'Tidak dapat mengakses kamera/mikrofon, bergabung dalam mode terima saja',
-    waiting: 'Menunggu video lawan…', waitPeer: 'Menunggu teman bergabung ke panggilan…', camOff: 'Kamera nonaktif', me: 'Saya', meSuffix: ' (saya)',
+    waiting: 'Menunggu video lawan…', waitPeer: 'Menunggu video terhubung', camOff: 'Kamera nonaktif', me: 'Saya', meSuffix: ' (saya)',
     online: n => n + ' peserta online',
     noMic: 'Tidak ada mikrofon',
     copied: 'Tautan undangan disalin', copyPrompt: 'Salin tautan ini dan kirim ke lawan bicara:',
@@ -271,7 +271,7 @@ const I18N = {
     qualityLabel: 'Quality', qSmooth: 'Smooth (saves data)', qStd: 'Standard 720P', qHd: 'HD 1080P',
     join: 'Join Call', joining: 'Connecting…', hint: 'Allow camera and microphone access when joining for the first time',
     noRoom: 'Please enter a room number', noMedia: 'Camera/microphone unavailable, joining in receive-only mode',
-    waiting: 'Waiting for video…', waitPeer: 'Waiting for your friend to join the call…', camOff: 'Camera off', me: 'Me', meSuffix: ' (me)',
+    waiting: 'Waiting for video…', waitPeer: 'Waiting for video connection', camOff: 'Camera off', me: 'Me', meSuffix: ' (me)',
     online: n => n + ' online',
     noMic: 'No microphone found',
     copied: 'Invite link copied', copyPrompt: 'Copy this link and send it to the other person:',
@@ -298,7 +298,7 @@ const I18N = {
     qualityLabel: 'Chất lượng', qSmooth: 'Mượt (tiết kiệm data)', qStd: 'Tiêu chuẩn 720P', qHd: 'HD 1080P',
     join: 'Tham gia gọi', joining: 'Đang kết nối…', hint: 'Cho phép trình duyệt truy cập camera và micro khi tham gia lần đầu',
     noRoom: 'Vui lòng nhập số phòng', noMedia: 'Không truy cập được camera/micro, tham gia ở chế độ chỉ nhận',
-    waiting: 'Đang chờ video…', waitPeer: 'Đang chờ bạn tham gia cuộc gọi…', camOff: 'Đã tắt camera', me: 'Tôi', meSuffix: ' (tôi)',
+    waiting: 'Đang chờ video…', waitPeer: 'Đang chờ kết nối video', camOff: 'Đã tắt camera', me: 'Tôi', meSuffix: ' (tôi)',
     online: n => n + ' người trực tuyến',
     noMic: 'Không có micro',
     copied: 'Đã sao chép link mời', copyPrompt: 'Sao chép link này và gửi cho người kia:',
@@ -767,7 +767,7 @@ function applyLang() {
   document.querySelectorAll('.cell').forEach(cell => {
     const local = cell.dataset.id === 'local';
     const phSpan = cell.querySelector('.placeholder span');
-    if (phSpan) phSpan.textContent = local ? L.camOff : L.waiting;
+    if (phSpan) phSpan.textContent = cell.dataset.id === 'wait' ? L.waitPeer : local ? L.camOff : L.waiting; // 等待占位格切语言时保持 waitPeer 文案
     const tag = cell.querySelector('.tag');
     if (tag) {
       const dot = tag.querySelector('.dot');
