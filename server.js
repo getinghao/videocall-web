@@ -306,11 +306,21 @@ function histAdd(room, m) {
   let arr = hist.get(room); if (!arr) { arr = []; hist.set(room, arr); }
   const last = arr[arr.length - 1];
   if (last && last.mid === m.mid) return; // 同一定句发给多个成员/桥重投，只记一次
-  arr.push({ n: m.name || '', fp: m.sfp || '', t: m.text, o: m.orig || '', ts: Date.now(), mid: m.mid });
+  // R2/M-A（12-10 业主定：历史按设备指纹归属）：p=本句在场成员指纹集。回放只发给 p 含自己 fp 的设备
+  // → 房间号被复用/新人知道口令也看不到上一场对话；当事双方各自仍见完整双人实录。
+  // 跨机联邦：说话人 fp 随 sfp 必入 p；听者 fp 由其所在节点记的那份 rooms 扫描带入，两台收敛后双方在哪台都能恢复。
+  const ps = new Set(); const peers = rooms.get(room);
+  if (peers) for (const mm of peers.values()) if (isReal(mm) && mm.fp) ps.add(mm.fp);
+  if (m.sfp) ps.add(m.sfp);
+  arr.push({ n: m.name || '', fp: m.sfp || '', p: [...ps], t: m.text, o: m.orig || '', ts: Date.now(), mid: m.mid });
   if (arr.length > 200) arr.splice(0, arr.length - 200);
   histSaveSoon();
 }
-function histGet(room) { const a = hist.get(room); if (!a) return []; return a.slice(-100).map(({ mid, ...h }) => h); }
+// 只回放"该设备当时在场"的条目；无 fp（旧客户端）拿不到任何历史；无 p 的存量旧条目一律不再回放（M-A 隐私优先）
+function histGet(room, fp) {
+  const a = hist.get(room); if (!a || !fp) return [];
+  return a.filter((h) => h.p && h.p.includes(fp)).slice(-100).map(({ mid, p, ...h }) => h);
+}
 function histLoad() {
   try {
     for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(HIST_FILE, 'utf8')))) if (Array.isArray(v) && v.length) hist.set(k, v);
@@ -460,7 +470,7 @@ async function handlePoll(req, res) {
     }
     const r = joinRoom('poll', { queue: [] }, body.room, body.name, body.lang, body.dst, body.site, body.fp, body.rtc);
     if (r.error) return json({ ok: false, error: r.error });
-    return json({ ok: true, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room) });
+    return json({ ok: true, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room, r.member.fp) });
   }
   if (action === 'send') {
     const rkey = roomKey(body.site, body.room);
@@ -1166,7 +1176,7 @@ wss.on('connection', (ws, req) => {
       const r = joinRoom('ws', { ws }, msg.room, msg.name, msg.lang, msg.dst, msg.site, msg.fp, msg.rtc);
       if (r.error) { ws.send(JSON.stringify({ type: 'auth-fail', error: r.error })); return; }
       ctx = { room: r.room, clientId: r.clientId, member: r.member };
-      ws.send(JSON.stringify({ type: 'joined', room: r.room, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room), isHost: !!r.member.isHost }));
+      ws.send(JSON.stringify({ type: 'joined', room: r.room, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room, r.member.fp), isHost: !!r.member.isHost }));
       return;
     }
 
