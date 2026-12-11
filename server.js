@@ -158,10 +158,10 @@ function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
   for (const id of others) { const om = peers.get(id); if (isReal(om)) memberSend(om, { type: 'peer-joined', id: clientId, name: member.name, nuid: member.nuid }); } // 远端代理由桥的 member-join 路径通知，避免重复
   console.log(`[join:${kind}] ${room} ${clientId} "${member.name}" 当前 ${peers.size} 人`);
   bridgeSend({ t: 'member-join', room, member: { id: clientId, name: member.name, nuid: member.nuid } }); // 联邦：通知对端
-  const nertcOn = !!(NERTC_APPKEY && NERTC_SECRET && process.env.NERTC_MEDIA !== '0');
+  // 云信 NERTC 下发已于 2026-12-11 移除（引擎全量火山）；nertc 字段保留恒 null（旧客户端 `msg.nertc &&` 守卫兼容）
   // 火山：全局 env 开启（RTC_ENGINE=volc，正式切换）或本成员会话带 ?rtc=volc（临时测试入口，2026-12-07 业主要求"测试也走完整正式界面"）
   const volcOn = !!(VOLC.appId && VOLC.appKey) && (RTC_ENGINE === 'volc' || rtcPref === 'volc');
-  return { room, clientId, member, peers: others.map((id) => ({ id, name: peers.get(id).name, nuid: peers.get(id).nuid })), nertc: nertcOn && !volcOn ? { channel: room.replace(':', '-') } : null, rtc: volcOn ? { engine: 'volc', room: room.replace(':', '-') } : null };
+  return { room, clientId, member, peers: others.map((id) => ({ id, name: peers.get(id).name, nuid: peers.get(id).nuid })), nertc: null, rtc: volcOn ? { engine: 'volc', room: room.replace(':', '-') } : null };
 }
 
 function relay(room, from, to, data) {
@@ -644,7 +644,7 @@ let intlDead = false; // 额度耗尽(11201)/鉴权异常时置位，本进程�
 // 火山引擎 RTC（2026-12-07 准备，env RTC_ENGINE=volc 才启用，默认仍 NERTC 不上线）
 // token 算法从官方临时Token逆向并逐字节 HMAC 验证通过：int16LE(len)+msg+int16LE(32)+HmacSHA256(appKey,msg)，msg 小端
 const VOLC = { appId: process.env.VOLC_APPID || '', appKey: process.env.VOLC_APPKEY || '', ak: process.env.VOLC_AK || '', sk: process.env.VOLC_SK || '', region: process.env.VOLC_REGION || 'cn-beijing' };
-const RTC_ENGINE = process.env.RTC_ENGINE || 'nertc';
+const RTC_ENGINE = process.env.RTC_ENGINE || 'volc'; // 12-11：云信已退役，默认火山（原默认 nertc 已无意义）
 // ③ 冻结僵尸服务端踢除（2026-12-08 业主）：app 级心跳 act 超过此毫秒无更新=页面被系统冻结（JS 停但 WS 仍自动 pong），
 // 调火山 OpenAPI 强制移出房间停止在房计费。需 VOLC_AK/VOLC_SK 才启用（未配则整个机制跳过，零影响）。
 const VOLC_KICK_MS = parseInt(process.env.VOLC_KICK_MS || '150000', 10);
@@ -1168,34 +1168,8 @@ function handleAsr(room, member, msg) {
   if (msg.chunk) member.iat.push(msg.chunk);
 }
 
-// ---------- NERTC token 签发（网易云信实时音视频，验证/接入用） ----------
-// 官方算法（doc server-apis/TcxNDAxMTI）：signature = sha1hex(appKey + uid + curTimeMs + ttlSec + channelName + appSecret)
-// token = base64( {"signature":...,"curTime":<毫秒>,"ttl":<秒>} )。注意是 SHA1，不是 SHA256！
-const NERTC_APPKEY = process.env.NERTC_APPKEY || '';
-const NERTC_SECRET = process.env.NERTC_SECRET || '';
-function nertcToken(channelName, uid, ttlSec) {
-  const curTime = Date.now();
-  const ttl = Math.min(ttlSec || 3600, 86400);
-  const signature = crypto.createHash('sha1').update(`${NERTC_APPKEY}${uid}${curTime}${ttl}${channelName}${NERTC_SECRET}`).digest('hex');
-  return Buffer.from(JSON.stringify({ signature, curTime, ttl }), 'utf8').toString('base64');
-}
-function handleNertcToken(req, res, u) {
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  if (!NERTC_APPKEY || !NERTC_SECRET) { res.writeHead(503); return res.end('{"error":"NERTC 未配置"}'); }
-  const ip = clientIp(req);
-  if (rlHit('ntk:' + ip, 10, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); } // 10 次/分钟/IP
-  // 主应用接入模式：客户端传进房时下发的 ntk（票据），服务端反查成员并**用成员自己的 nuid** 签名（2026-12-07 安全加固：
-  // 此前零鉴权=任何人可为任意房间签发令牌旁听通话+计费炸弹）
-  const site = u.searchParams.get('site') === 'en' ? 'en' : 'id';
-  const roomRaw = String(u.searchParams.get('room') || '').trim().toUpperCase().slice(0, 12);
-  const channel = site + '-' + roomRaw;
-  const tk = String(u.searchParams.get('tk') || '');
-  let owner = null;
-  if (tk) { const ps = rooms.get(roomKey(site, roomRaw)); if (ps) for (const [, m] of ps) if (m.ntk === tk) { owner = m; break; } }
-  if (!owner) { res.writeHead(403); return res.end('{"error":"tk"}'); }
-  res.end(JSON.stringify({ appkey: NERTC_APPKEY, token: nertcToken(channel, owner.nuid, 1800), uid: owner.nuid, channel }));
-}
+// NERTC token 签发已于 2026-12-11 删除（引擎全量切火山，云信 12-12 到期不再续；
+// 恢复需连同 /api/nertc/token 路由、joinRoom 的 nertc 下发与 NERTC_APPKEY/SECRET env 一起回补，参考版本 20261211-0925-rm-nertc 的 meta）
 
 // 火山引擎 RTC token（2026-12-07 准备，RTC_ENGINE=volc 才生效）：同样绑定 ntk 票据+限流，roomId/userId 与签发严格一致
 function handleVolcToken(req, res, u) {
@@ -1249,7 +1223,6 @@ const server = http.createServer((req, res) => {
   if (req.url.startsWith('/en/')) req.url = req.url.slice(3);
   if (req.url.startsWith('/api/poll')) { handlePoll(req, res); return; }
   if (req.url.split('?')[0] === '/api/log') { handleLog(req, res); return; }
-  if (req.url.split('?')[0] === '/api/nertc/token') { handleNertcToken(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/volc/token') { handleVolcToken(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/invite') { handleInvite(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/captcha') { if (req.method === 'POST') capSolve(req, res); else capIssue(req, res); return; } // 滑块验证码：GET 出题 / POST 验码
