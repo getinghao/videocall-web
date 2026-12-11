@@ -64,7 +64,7 @@ const INVITE_SECRET = process.env.BRIDGE_SECRET || '';
 if (!INVITE_SECRET) console.warn('[SECURITY] BRIDGE_SECRET 未配置：邀请令牌功能已禁用');
 function mintInvite(rk) {
   if (!INVITE_SECRET) return null;
-  const exp = Date.now() + 3600000;
+  const exp = Date.now() + 86400000; // 24h（12-11 业主定：个人自用，1h 太短朋友隔天打不开；令牌绑房间号无状态可跨机验）
   const payload = rk + '.' + exp;
   const sig = crypto.createHmac('sha256', INVITE_SECRET).update(payload).digest('hex').slice(0, 32);
   return Buffer.from(payload + '.' + sig).toString('base64url');
@@ -1216,7 +1216,7 @@ function handleInvite(req, res, u) {
   if (!checkPass(roomRaw, pass)) { banNote(ip); return res.end('{"error":"badpass"}'); }
   const token = mintInvite(rk);
   if (!token) return res.end('{"error":"invite-disabled"}'); // R2/C2：未配 BRIDGE_SECRET 时明确拒绝（前端自动退回带密码链接）
-  res.end(JSON.stringify({ token, expireIn: 3600 }));
+  res.end(JSON.stringify({ token, expireIn: 86400 }));
 }
 
 // ---------- 客户端错误上报（远程排障用） ----------
