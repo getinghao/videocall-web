@@ -47,11 +47,17 @@ node server.js
 
 ### 放置 RTC SDK
 
-前端按需加载引擎 SDK（文件不随本仓库分发）：
+媒体引擎为**火山引擎 RTC（VolcEngineRTC）**，SDK 由官方分发、不随本仓库打包。获取方式（任选其一）：
 
-| 引擎 | 文件 | 放置位置 |
+- **官方 GitHub 仓库**：<https://github.com/volcengine/VolcEngineRTC>（Web 端示例见 [`Web/`](https://github.com/volcengine/VolcEngineRTC/tree/main/Web)，其 `QuickStart_Demo` 的 `lib/` 内含 SDK 本体与集成示例）
+- **npm**：`npm i @volcengine/rtc`，取其 UMD 构建（`window.VERTC`）
+- **官方文档**：<https://www.volcengine.com/docs/6348>（Web SDK 集成 / API 参考 <https://www.volcengine.com/docs/6348/70010>）
+
+本项目前端按 `public/volc/volc-rtc.min.js` 这个路径动态加载 UMD 构建（`window.VERTC`），把上面拿到的 SDK 文件放到该位置即可：
+
+| 引擎 | 文件（UMD 构建） | 放置位置 |
 |---|---|---|
-| 火山 VERTC | [volc-rtc.min.js](https://www.npmjs.com/package/@volcengine/rtc)（UMD 构建） | `public/volc/volc-rtc.min.js` |
+| 火山 VERTC | [VolcEngineRTC](https://github.com/volcengine/VolcEngineRTC) / [@volcengine/rtc](https://www.npmjs.com/package/@volcengine/rtc) | `public/volc/volc-rtc.min.js` |
 
 ### 申请密钥
 
