@@ -211,7 +211,7 @@ const I18N = {
     lobbyTitle: '开始视频通话', lobbySub: '输入房间号，把邀请链接发给对方即可连接',
     nameLabel: '昵称', namePh: '你的昵称', roomLabel: '房间号', roomPh: '例如 MEET-123',
     passLabel: '访问密码', passPh: '请输入访问密码', badPass: '密码错误',
-    capTitle: '安全验证', capHint: '向右拖动滑块，滑到最底完成验证', capCancel: '取消', capFail: '验证失败，请再试一次',
+    capTitle: '安全验证', capHint: '向右拖动滑块，滑到最底完成验证', capCancel: '取消', capFail: '验证失败，请再试一次', capWait: '解锁次数已用完，请 1 小时后再试',
     connectedPoll: '已连接（兼容模式）', connFail: '无法连接服务器', fullMsg: '当前在线人数已满（私人服务），请稍后再试',
     camLabel: '摄像头', micLabel: '麦克风',
     qualityLabel: '画质', qSmooth: '流畅（省流量）', qStd: '标准 720P', qHd: '高清 1080P',
@@ -238,7 +238,7 @@ const I18N = {
     lobbyTitle: 'Mulai Panggilan Video', lobbySub: 'Masukkan nomor ruang, kirim tautan undangan ke lawan bicara untuk terhubung',
     nameLabel: 'Nama', namePh: 'Nama kamu', roomLabel: 'Nomor Ruang', roomPh: 'Misalnya MEET-123',
     passLabel: 'Kata Sandi', passPh: 'Masukkan kata sandi', badPass: 'Kata sandi salah',
-    capTitle: 'Verifikasi keamanan', capHint: 'Geser slider ke ujung kanan untuk menyelesaikan verifikasi', capCancel: 'Batal', capFail: 'Verifikasi gagal — coba lagi',
+    capTitle: 'Verifikasi keamanan', capHint: 'Geser slider ke ujung kanan untuk menyelesaikan verifikasi', capCancel: 'Batal', capFail: 'Verifikasi gagal — coba lagi', capWait: 'Batas buka kunci tercapai — coba lagi dalam 1 jam',
     connectedPoll: 'Terhubung (mode kompatibel)', connFail: 'Tidak dapat terhubung ke server', fullMsg: 'Layanan sedang penuh (penggunaan pribadi), coba lagi nanti',
     camLabel: 'Kamera', micLabel: 'Mikrofon',
     qualityLabel: 'Kualitas', qSmooth: 'Lancar (hemat kuota)', qStd: 'Standar 720P', qHd: 'HD 1080P',
@@ -265,7 +265,7 @@ const I18N = {
     lobbyTitle: 'Start a Video Call', lobbySub: 'Enter a room number and send the invite link to the other person',
     nameLabel: 'Nickname', namePh: 'Your nickname', roomLabel: 'Room Number', roomPh: 'e.g. MEET-123',
     passLabel: 'Passcode', passPh: 'Enter passcode', badPass: 'Wrong passcode',
-    capTitle: 'Security check', capHint: 'Slide the handle to the far right to verify', capCancel: 'Cancel', capFail: 'Verification failed — try again',
+    capTitle: 'Security check', capHint: 'Slide the handle to the far right to verify', capCancel: 'Cancel', capFail: 'Verification failed — try again', capWait: 'Unlock limit reached — try again in 1 hour',
     connectedPoll: 'Connected (compat mode)', connFail: 'Cannot reach server', fullMsg: 'Service is at capacity (private use), try again later',
     camLabel: 'Camera', micLabel: 'Microphone',
     qualityLabel: 'Quality', qSmooth: 'Smooth (saves data)', qStd: 'Standard 720P', qHd: 'HD 1080P',
@@ -292,7 +292,7 @@ const I18N = {
     lobbyTitle: 'Bắt đầu gọi video', lobbySub: 'Nhập số phòng rồi gửi link mời cho người kia là kết nối',
     nameLabel: 'Biệt danh', namePh: 'Biệt danh của bạn', roomLabel: 'Số phòng', roomPh: 'VD: MEET-123',
     passLabel: 'Mật khẩu', passPh: 'Nhập mật khẩu', badPass: 'Sai mật khẩu',
-    capTitle: 'Xác minh an toàn', capHint: 'Kéo thanh trượt sang hết bên phải để xác minh', capCancel: 'Hủy', capFail: 'Xác minh thất bại — thử lại',
+    capTitle: 'Xác minh an toàn', capHint: 'Kéo thanh trượt sang hết bên phải để xác minh', capCancel: 'Hủy', capFail: 'Xác minh thất bại — thử lại', capWait: 'Đã hết lượt mở khóa — thử lại sau 1 giờ',
     connectedPoll: 'Đã kết nối (tương thích)', connFail: 'Không kết nối được máy chủ', fullMsg: 'Dịch vụ đã đủ người (dùng riêng), vui lòng thử lại sau',
     camLabel: 'Camera', micLabel: 'Micro',
     qualityLabel: 'Chất lượng', qSmooth: 'Mượt (tiết kiệm data)', qStd: 'Tiêu chuẩn 720P', qHd: 'HD 1080P',
@@ -744,7 +744,7 @@ function runCaptcha() {
             dead = true; off(); ov.remove();
             capToken = j.token; try { sessionStorage.setItem('vc-ctk', j.token); } catch {}
             resolve(j.token);
-          } else { toastMsg(t('capFail'), true); springBack(); }
+          } else { toastMsg(j.error === 'wait' ? t('capWait') : t('capFail'), true); springBack(); }
         })
         .catch(() => { if (!dead) { toastMsg(t('capFail'), true); springBack(); } });
     };
