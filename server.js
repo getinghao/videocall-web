@@ -490,13 +490,23 @@ function banNote(ip) {
     console.log(`[ban] ${ip} 1 分钟内错口令 ${e.n} 次 → 拉黑 1 小时（滑块可提前解锁）`);
   }
 }
-setInterval(() => { const now = Date.now(); for (const [k, v] of ipBan) if (v <= now) ipBan.delete(k); for (const [k, e] of badpassCnt) if (now - e.t > 300000) badpassCnt.delete(k); }, 300000).unref();
+setInterval(() => { const now = Date.now(); for (const [k, v] of ipBan) if (v <= now) ipBan.delete(k); for (const [k, e] of badpassCnt) if (now - e.t > 300000) badpassCnt.delete(k); for (const [k, e] of capPassCnt) if (now - e.t > CAP_PASS_WIN + 600000) capPassCnt.delete(k); }, 300000).unref();
 
 // 滑块验证码（自研零依赖）：服务端出随机缺口 SVG 题（缺口 x 为答案，不下发），客户端拖拼图对位提交 x+轨迹统计；
 // 校验=位置容差 ±8px + 答题耗时 ≥600ms + 轨迹采样 ≥6 点 + 题目一次性消费（失败也要重新出题，防重放/暴搜）。
 // 密钥：优先 BRIDGE_SECRET；未配则每次启动随机（令牌随重启失效，绝不用源码公开兜底值——同 C2 原则）。
 const CAP_SECRET = process.env.BRIDGE_SECRET || crypto.randomBytes(16).toString('hex');
 const capChallenges = new Map(); // id -> {x, y, t0, ip}
+// 防"错6次→秒过码→再错6次"无限循环（脚本可自动过码，拉黑本应封顶尝试量）：
+// 每 IP 每小时最多过码 3 次 → 每小时口令尝试硬上限 = 4 轮 × 6 = 24 次/IP。真人 1 小时输错 24 次不存在。
+const CAP_PASS_MAX = 3, CAP_PASS_WIN = 3600000;
+const capPassCnt = new Map(); // ip -> {n, t}
+function capPassGet(ip) {
+  const now = Date.now();
+  let e = capPassCnt.get(ip);
+  if (!e || now - e.t > CAP_PASS_WIN) { e = { n: 0, t: now }; capPassCnt.set(ip, e); }
+  return e;
+}
 function capIssue(req, res) {
   const ip = clientIp(req);
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -528,6 +538,9 @@ async function capSolve(req, res) {
   // 仅成功才消费题目——失败可同题重试，杜绝旧版"失败→重新出题→429 限流"死循环。
   const okPos = (body.p !== undefined) ? Number(body.p) >= 0.95 : Math.abs(Number(body.x) - (c.x - 20)) <= 8;
   if (!okPos || dur < 300 || (tr.pts | 0) < 6) return res.end('{"ok":false,"error":"bad"}');
+  const pc = capPassGet(ip);
+  if (pc.n >= CAP_PASS_MAX) return res.end('{"ok":false,"error":"wait"}'); // 本小时过码额度用完：题目不消费也没用，硬等
+  pc.n++;
   capChallenges.delete(String(body.id)); // 一次性消费（成功才删）
   const exp = Date.now() + 1800000;
   const sig = crypto.createHmac('sha256', CAP_SECRET).update(ip + '.' + exp).digest('hex').slice(0, 16);
