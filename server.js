@@ -27,7 +27,7 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png; charset=utf-8',
   '.ico': 'image/x-icon',
-  '.wasm': 'application/wasm' // NERTC SDK 的 wasm 必须此类型，否则 instantiateStreaming 失败
+  '.wasm': 'application/wasm' // wasm 必须此 MIME，否则 instantiateStreaming 失败
 };
 
 // ---------- 统一房间 ----------
@@ -46,7 +46,7 @@ function memberSend(m, msg) {
 }
 
 // 房间命名空间：主站(印尼)与英文站同名房间互不相通；site 缺省 'id'（兼容未升级的旧客户端）
-// 超长直接拒绝而非截断（2026-12-07 安全加固：截断会让前 12 字符相同的不同房间共享同一 NERTC 媒体频道）
+// 超长直接拒绝而非截断（2026-12-07 安全加固：截断会让前 12 字符相同的不同房间共享同一 SFU 媒体频道）
 function roomKey(site, roomName) {
   const raw = String(roomName || '').trim().toUpperCase();
   if (raw.length > 12) return '';
@@ -117,11 +117,11 @@ function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
   // 译文目标语言：客户端按站点显式声明（主站 zh→id/id→zh；英文站 zh→en/en→zh）；缺省按主站规则兼容旧客户端
   const md = ['id', 'en', 'zh'].includes(dst) ? dst : (ml === 'id' || ml === 'en' ? 'zh' : 'id');
   const member = { id: clientId, lang: ml, dst: md, site: site === 'en' ? 'en' : 'id', rtcPref: rtcPref === 'volc' ? 'volc' : '', name: String(name || '').trim().slice(0, 24) || '访客', fp: String(fp || '').slice(0, 40), kind, ts: Date.now(), dead: false, ...extra };
-  // NERTC 数字 uid：由 clientId 派生（同房间唯一），跨机成员靠它把 NERTC 流映射回画面格子
+  // SFU 数字 uid：由 clientId 派生（同房间唯一），跨机成员靠它把远端流映射回画面格子
   let nh = 0; for (const ch of clientId) nh = (nh * 31 + ch.charCodeAt(0)) >>> 0;
   member.nuid = (nh % 2000000000) + 1;
   // 安全加固（2026-12-07 渗透测试 H1/H3）：每成员随机会话密钥——轮询 send/fetch/leave 必须带 stk；
-  // NERTC token 必须带 ntk（并绑定成员自己的 nuid 签发）。此前轮询"知道 clientId 即可冒名/窥听/踢人"、token 接口零鉴权
+  // RTC token 必须带 ntk（并绑定成员自己的 nuid 签发）。此前轮询"知道 clientId 即可冒名/窥听/踢人"、token 接口零鉴权
   member.stk = crypto.randomBytes(12).toString('hex');
   member.ntk = crypto.randomBytes(8).toString('hex');
   member.lastAct = Date.now(); // ③ app 级心跳时间戳（冻结僵尸检测基准）
@@ -158,10 +158,9 @@ function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
   for (const id of others) { const om = peers.get(id); if (isReal(om)) memberSend(om, { type: 'peer-joined', id: clientId, name: member.name, nuid: member.nuid }); } // 远端代理由桥的 member-join 路径通知，避免重复
   console.log(`[join:${kind}] ${room} ${clientId} "${member.name}" 当前 ${peers.size} 人`);
   bridgeSend({ t: 'member-join', room, member: { id: clientId, name: member.name, nuid: member.nuid } }); // 联邦：通知对端
-  // 云信 NERTC 下发已于 2026-12-11 移除（引擎全量火山）；nertc 字段保留恒 null（旧客户端 `msg.nertc &&` 守卫兼容）
-  // 火山：全局 env 开启（RTC_ENGINE=volc，正式切换）或本成员会话带 ?rtc=volc（临时测试入口，2026-12-07 业主要求"测试也走完整正式界面"）
+  // 火山：全局 env 开启（RTC_ENGINE=volc）或本成员会话带 ?rtc=volc（测试入口，双方需一致）
   const volcOn = !!(VOLC.appId && VOLC.appKey) && (RTC_ENGINE === 'volc' || rtcPref === 'volc');
-  return { room, clientId, member, peers: others.map((id) => ({ id, name: peers.get(id).name, nuid: peers.get(id).nuid })), nertc: null, rtc: volcOn ? { engine: 'volc', room: room.replace(':', '-') } : null };
+  return { room, clientId, member, peers: others.map((id) => ({ id, name: peers.get(id).name, nuid: peers.get(id).nuid })), rtc: volcOn ? { engine: 'volc', room: room.replace(':', '-') } : null };
 }
 
 function relay(room, from, to, data) {
@@ -593,7 +592,7 @@ async function handlePoll(req, res) {
     }
     const r = joinRoom('poll', { queue: [] }, body.room, body.name, body.lang, body.dst, body.site, body.fp, body.rtc);
     if (r.error) return json({ ok: false, error: r.error });
-    return json({ ok: true, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room, r.member.fp) });
+    return json({ ok: true, clientId: r.clientId, peers: r.peers, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room, r.member.fp) });
   }
   if (action === 'send') {
     const rkey = roomKey(body.site, body.room);
@@ -641,10 +640,10 @@ const XF_INTL = {
   apiSecret: process.env.XF_INTL_SECRET || ''
 };
 let intlDead = false; // 额度耗尽(11201)/鉴权异常时置位，本进程内 id 会话回退国内 niche
-// 火山引擎 RTC（2026-12-07 准备，env RTC_ENGINE=volc 才启用，默认仍 NERTC 不上线）
+// 火山引擎 RTC（唯一媒体引擎）
 // token 算法从官方临时Token逆向并逐字节 HMAC 验证通过：int16LE(len)+msg+int16LE(32)+HmacSHA256(appKey,msg)，msg 小端
 const VOLC = { appId: process.env.VOLC_APPID || '', appKey: process.env.VOLC_APPKEY || '', ak: process.env.VOLC_AK || '', sk: process.env.VOLC_SK || '', region: process.env.VOLC_REGION || 'cn-beijing' };
-const RTC_ENGINE = process.env.RTC_ENGINE || 'volc'; // 12-11：云信已退役，默认火山（原默认 nertc 已无意义）
+const RTC_ENGINE = process.env.RTC_ENGINE || 'volc'; // 默认火山
 // ③ 冻结僵尸服务端踢除（2026-12-08 业主）：app 级心跳 act 超过此毫秒无更新=页面被系统冻结（JS 停但 WS 仍自动 pong），
 // 调火山 OpenAPI 强制移出房间停止在房计费。需 VOLC_AK/VOLC_SK 才启用（未配则整个机制跳过，零影响）。
 const VOLC_KICK_MS = parseInt(process.env.VOLC_KICK_MS || '150000', 10);
@@ -1168,10 +1167,7 @@ function handleAsr(room, member, msg) {
   if (msg.chunk) member.iat.push(msg.chunk);
 }
 
-// NERTC token 签发已于 2026-12-11 删除（引擎全量切火山，云信 12-12 到期不再续；
-// 恢复需连同 /api/nertc/token 路由、joinRoom 的 nertc 下发与 NERTC_APPKEY/SECRET env 一起回补，参考版本 20261211-0925-rm-nertc 的 meta）
-
-// 火山引擎 RTC token（2026-12-07 准备，RTC_ENGINE=volc 才生效）：同样绑定 ntk 票据+限流，roomId/userId 与签发严格一致
+// 火山引擎 RTC token：绑定 ntk 票据+限流，roomId/userId 与签发严格一致
 function handleVolcToken(req, res, u) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
@@ -1219,7 +1215,7 @@ async function handleLog(req, res) {
 // ---------- 静态文件 ----------
 const server = http.createServer((req, res) => {
   // 英文站 /vn/en/* 经 nginx 剥掉 /vn 后到 node 是 /en/*：API 也要剥 /en 前缀，
-  // 否则 api/turn、api/poll、api/nertc/token、api/version 在英文站全部 404（2026-12-06 实锤：英文站此前 TURN/轮询兜底/NERTC 静默失效，只剩 WS 能用）
+  // 否则 api/poll、api/volc/token、api/version 在英文站全部 404（2026-12-06 实锤：英文站此前轮询兜底静默失效，只剩 WS 能用）
   if (req.url.startsWith('/en/')) req.url = req.url.slice(3);
   if (req.url.startsWith('/api/poll')) { handlePoll(req, res); return; }
   if (req.url.split('?')[0] === '/api/log') { handleLog(req, res); return; }
@@ -1233,7 +1229,7 @@ const server = http.createServer((req, res) => {
   }
   let p = decodeURIComponent(req.url.split('?')[0]);
   if (p === '/' || p === '/en' || p === '/en/') p = '/index.html'; // /video/en = 英文站入口（前端按路径切英文 UI）
-  if (p.startsWith('/en/')) p = p.slice(3); // 英文站相对路径资源（nertc SDK/wasm）落回同一 public 根：/en/nertc/x → /nertc/x（2026-12-06 修复：此前 404 导致英文站从未加载 NERTC）
+  if (p.startsWith('/en/')) p = p.slice(3); // 英文站相对路径资源（SDK/wasm）落回同一 public 根：/en/volc/x → /volc/x（2026-12-06 修复：此前 404 导致英文站从未加载引擎 SDK）
   const file = path.join(ROOT, path.normalize(p));
   if (file !== ROOT && !file.startsWith(ROOT + path.sep)) { res.writeHead(403); return res.end('Forbidden'); } // R2/L-B：加 path.sep，堵 publicXXX 同前缀兄弟目录
   fs.readFile(file, (err, data) => {
@@ -1294,7 +1290,7 @@ wss.on('connection', (ws, req) => {
       const r = joinRoom('ws', { ws }, msg.room, msg.name, msg.lang, msg.dst, msg.site, msg.fp, msg.rtc);
       if (r.error) { ws.send(JSON.stringify({ type: 'auth-fail', error: r.error })); return; }
       ctx = { room: r.room, clientId: r.clientId, member: r.member };
-      ws.send(JSON.stringify({ type: 'joined', room: r.room, clientId: r.clientId, peers: r.peers, nertc: r.nertc, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room, r.member.fp), isHost: !!r.member.isHost }));
+      ws.send(JSON.stringify({ type: 'joined', room: r.room, clientId: r.clientId, peers: r.peers, rtc: r.rtc, nuid: r.member.nuid, stk: r.member.stk, ntk: r.member.ntk, hist: histGet(r.room, r.member.fp), isHost: !!r.member.isHost }));
       return;
     }
 
