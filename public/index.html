@@ -20,7 +20,7 @@ header{display:flex;align-items:center;gap:12px;padding:calc(12px + env(safe-are
 header h1{font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}
 header h1 .logo{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#8957e5);display:inline-flex;align-items:center;justify-content:center;font-size:13px}
 #status{margin-left:auto;margin-right:auto;display:flex;align-items:center;gap:6px;color:var(--sub);font-size:12px;white-space:nowrap}
-.langSel{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:2px 6px;font-size:13px;outline:none;cursor:pointer;margin-right:8px;font-family:inherit;max-width:132px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.langSel{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:2px 4px;font-size:12px;outline:none;cursor:pointer;margin-right:8px;font-family:inherit;max-width:104px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 .langSel:focus{border-color:var(--accent)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--sub);flex:none}
 .dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--danger)}
@@ -144,7 +144,7 @@ body.incall header{display:none}
   <div id="status">
     <span class="dot" id="statusDot"></span><span id="statusText">未连接</span>
   </div>
-  <select id="langSelect" onchange="setLang(this.value)" title="Language"><!-- 选项由启动脚本按站点生成 --></select>
+  <select id="langSelect" class="langSel" onchange="setLang(this.value)" title="Language"><!-- 选项由启动脚本按站点生成 --></select>
 </header>
 
 <main>
