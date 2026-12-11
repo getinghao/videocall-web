@@ -140,6 +140,7 @@ body.incall header{display:none}
   <h1><span class="logo">📹</span><span class="ttl" data-i18n="appTitle">云视频通话</span></h1>
   <div id="roomBadge"><span data-i18n="room">房间</span> <b id="roomName"></b>
     <button class="btn" style="padding:2px 10px;font-size:12px" onclick="copyInvite()"><span class="dsk" data-i18n="copyLink">复制链接</span><span class="mb">🔗</span></button>
+    <button class="btn" style="padding:2px 10px;font-size:12px;background:#25D366;border-color:#25D366;color:#fff" onclick="shareInvite()"><span class="dsk" data-i18n="shareWa">分享</span><span class="mb">💬</span></button>
   </div>
   <div id="status">
     <span class="dot" id="statusDot"></span><span id="statusText">未连接</span>
@@ -179,7 +180,7 @@ body.incall header{display:none}
 
   <div id="stage">
     <div id="callTop">
-      <div id="callRoom"><span data-i18n="room">房间</span> <b id="roomName2"></b><button data-i18n-title="copyLink" title="复制链接" onclick="copyInvite()">🔗</button></div>
+      <div id="callRoom"><span data-i18n="room">房间</span> <b id="roomName2"></b><button data-i18n-title="copyLink" title="复制链接" onclick="copyInvite()">🔗</button><button data-i18n-title="shareWa" title="分享到 WhatsApp" style="color:#25D366" onclick="shareInvite()">💬</button></div>
       <div id="callCenter"><div id="callName">通话中</div><div id="callTime">00:00</div></div>
       <div id="callStatus"><span class="dot" id="callDot"></span><span class="st"></span><select id="callLang" class="langSel" onchange="setLang(this.value)" title="Language" style="margin-right:0"></select></div>
     </div>
@@ -219,7 +220,7 @@ const I18N = {
     waiting: '等待对方视频…', waitPeer: '等待对方接入视频', camOff: '摄像头已关闭', me: '我', meSuffix: '（我）',
     online: n => n + ' 人在线',
     noMic: '当前没有麦克风',
-    copied: '邀请链接已复制', copyPrompt: '复制此链接发给对方：',
+    copied: '邀请链接已复制', copyPrompt: '复制此链接发给对方：', shareWa: '分享', shareWaMsg: '加入我的视频通话，点链接直接进（免密码）：',
     micTitle: '麦克风', camTitle: '摄像头', leaveTitle: '挂断',
     lbMic: '麦克风', lbCam: '摄像头', lbFlip: '翻转', lbLeave: '挂断',
     flipTitle: '翻转摄像头（前/后）', oneCam: '只有一个摄像头', camSwitched: '已切换摄像头', peerLeft: '对方已离开，返回大厅', guestName: '朋友', hostLeft: '房主已离开，等待返回', roomDissolved: '房主已离开，房间已解散', roomMaxAge: '通话已满 1 小时自动结束（防挂机），重新加入即可继续', hostBack: '房主已返回',
@@ -246,7 +247,7 @@ const I18N = {
     waiting: 'Menunggu video lawan…', waitPeer: 'Menunggu video terhubung', camOff: 'Kamera nonaktif', me: 'Saya', meSuffix: ' (saya)',
     online: n => n + ' peserta online',
     noMic: 'Tidak ada mikrofon',
-    copied: 'Tautan undangan disalin', copyPrompt: 'Salin tautan ini dan kirim ke lawan bicara:',
+    copied: 'Tautan undangan disalin', copyPrompt: 'Salin tautan ini dan kirim ke lawan bicara:', shareWa: 'Bagikan', shareWaMsg: 'Gabung panggilan video saya — buka tautan untuk masuk tanpa kode:',
     micTitle: 'Mikrofon', camTitle: 'Kamera', leaveTitle: 'Akhiri panggilan',
     lbMic: 'Mikrofon', lbCam: 'Kamera', lbFlip: 'Balik', lbLeave: 'Akhiri',
     flipTitle: 'Balik kamera (depan/belakang)', oneCam: 'Hanya ada satu kamera', camSwitched: 'Kamera dialihkan', peerLeft: 'Pasangan keluar, kembali ke lobi', guestName: 'Teman', hostLeft: 'Pemilik ruang pergi, menunggu kembali', roomDissolved: 'Pemilik ruang pergi, ruang dibubarkan', roomMaxAge: 'Panggilan mencapai 1 jam dan berakhir otomatis — gabung lagi untuk lanjut', hostBack: 'Pemilik ruang kembali',
@@ -273,7 +274,7 @@ const I18N = {
     waiting: 'Waiting for video…', waitPeer: 'Waiting for video connection', camOff: 'Camera off', me: 'Me', meSuffix: ' (me)',
     online: n => n + ' online',
     noMic: 'No microphone found',
-    copied: 'Invite link copied', copyPrompt: 'Copy this link and send it to the other person:',
+    copied: 'Invite link copied', copyPrompt: 'Copy this link and send it to the other person:', shareWa: 'Share', shareWaMsg: 'Join my video call — open the link to join, no passcode:',
     micTitle: 'Microphone', camTitle: 'Camera', leaveTitle: 'Leave call',
     lbMic: 'Mic', lbCam: 'Camera', lbFlip: 'Flip', lbLeave: 'Leave',
     flipTitle: 'Flip camera (front/back)', oneCam: 'Only one camera available', camSwitched: 'Camera switched', peerLeft: 'Partner left, returning to lobby', guestName: 'Friend', hostLeft: 'Host left, waiting for return', roomDissolved: 'Host left, room dissolved', roomMaxAge: 'Call reached the 1-hour limit and ended automatically — rejoin to continue', hostBack: 'Host returned',
@@ -300,7 +301,7 @@ const I18N = {
     waiting: 'Đang chờ video…', waitPeer: 'Đang chờ kết nối video', camOff: 'Đã tắt camera', me: 'Tôi', meSuffix: ' (tôi)',
     online: n => n + ' người trực tuyến',
     noMic: 'Không có micro',
-    copied: 'Đã sao chép link mời', copyPrompt: 'Sao chép link này và gửi cho người kia:',
+    copied: 'Đã sao chép link mời', copyPrompt: 'Sao chép link này và gửi cho người kia:', shareWa: 'Chia sẻ', shareWaMsg: 'Tham gia gọi video của tôi — mở liên kết để vào, không cần mật khẩu:',
     micTitle: 'Micro', camTitle: 'Camera', leaveTitle: 'Kết thúc gọi',
     lbMic: 'Micro', lbCam: 'Camera', lbFlip: 'Đảo', lbLeave: 'Kết thúc',
     flipTitle: 'Đảo camera (trước/sau)', oneCam: 'Chỉ có một camera', camSwitched: 'Đã đổi camera', peerLeft: 'Đối tác đã rời đi, về phòng chờ', guestName: 'Bạn', hostLeft: 'Chủ phòng đã rời đi, đang chờ quay lại', roomDissolved: 'Chủ phòng đã rời đi, phòng đã giải tán', roomMaxAge: 'Cuộc gọi đủ 1 giờ tự kết thúc (chống treo) — tham gia lại để tiếp tục', hostBack: 'Chủ phòng đã quay lại',
@@ -1395,7 +1396,7 @@ function flushPcm() {
   sendPcm(pcm);
 }
 
-async function copyInvite() {
+async function buildInviteUrl() {
   // 分享链接免密进房（2026-12-09 业主）：向后端要一个 1 小时短时令牌（不暴露密码），客人点开自动填好房间+名字，一键进房
   let inviteQ = '';
   try {
@@ -1405,10 +1406,27 @@ async function copyInvite() {
   } catch (e) { reportError('invite-mint-err: ' + e.message); }
   const nameQ = '&name=' + encodeURIComponent(t('guestName') || '朋友');
   const shareOrigin = location.origin; // 多机联邦部署时可改成固定对外域名
-  const url = shareOrigin + location.pathname + '?room=' + encodeURIComponent(room) + nameQ + inviteQ + (RTC_PREF ? '&rtc=' + RTC_PREF : ''); // 保持所在站点路径；测试参数随链接传递（双方必须同引擎）
+  return shareOrigin + location.pathname + '?room=' + encodeURIComponent(room) + nameQ + inviteQ + (RTC_PREF ? '&rtc=' + RTC_PREF : ''); // 保持所在站点路径；测试参数随链接传递（双方必须同引擎）
+}
+async function copyInvite() {
+  const url = await buildInviteUrl();
   navigator.clipboard.writeText(url)
     .then(() => toastMsg(t('copied')))
     .catch(() => prompt(t('copyPrompt'), url));
+}
+// 一键分享到 WhatsApp（2026-12-11 业主）：优先系统分享面板（含 WhatsApp/微信/短信，用户自选），
+// 不支持则直开 wa.me（装了 App 跳 App 选人，没装落网页版）。分享面板被用户取消（AbortError）不再兜底。
+async function shareInvite() {
+  const url = await buildInviteUrl();
+  const msg = t('shareWaMsg') + ' ' + url;
+  if (navigator.share) {
+    try { await navigator.share({ text: msg, url }); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  const w = window.open('https://wa.me/?text=' + encodeURIComponent(msg), '_blank');
+  if (!w) { // 弹窗被拦截：退回复制链接
+    try { await navigator.clipboard.writeText(msg); toastMsg(t('copied')); } catch { prompt(t('copyPrompt'), msg); }
+  }
 }
 // 房主离开横幅（host-left 显示，host-back/room-dissolve 隐藏）——顶部常驻提示，比一闪而过的 toast 更适合"等待中"状态
 let hostBannerEl = null;
