@@ -20,8 +20,8 @@ header{display:flex;align-items:center;gap:12px;padding:calc(12px + env(safe-are
 header h1{font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}
 header h1 .logo{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#8957e5);display:inline-flex;align-items:center;justify-content:center;font-size:13px}
 #status{margin-left:auto;margin-right:auto;display:flex;align-items:center;gap:6px;color:var(--sub);font-size:12px;white-space:nowrap}
-#langSelect{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:2px 6px;font-size:13px;outline:none;cursor:pointer;margin-right:8px;font-family:inherit;max-width:132px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
-#langSelect:focus{border-color:var(--accent)}
+.langSel{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:2px 6px;font-size:13px;outline:none;cursor:pointer;margin-right:8px;font-family:inherit;max-width:132px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.langSel:focus{border-color:var(--accent)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--sub);flex:none}
 .dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--danger)}
 #roomBadge{display:none;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:4px 10px;font-size:13px}
@@ -101,7 +101,7 @@ body.incall header{display:none}
   #roomBadge{padding:3px 8px;font-size:12px;gap:6px}
   #roomBadge .dsk{display:none}
   #roomBadge .mb{display:inline}
-  #langSelect{padding:3px 4px;font-size:11px;margin-right:4px;max-width:104px}
+  .langSel{padding:3px 4px;font-size:11px;margin-right:4px;max-width:104px}
   #status{gap:4px;font-size:11px}
   #statusText{max-width:70px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .card{padding:20px}
@@ -181,7 +181,7 @@ body.incall header{display:none}
     <div id="callTop">
       <div id="callRoom"><span data-i18n="room">房间</span> <b id="roomName2"></b><button data-i18n-title="copyLink" title="复制链接" onclick="copyInvite()">🔗</button></div>
       <div id="callCenter"><div id="callName">通话中</div><div id="callTime">00:00</div></div>
-      <div id="callStatus"><span class="dot" id="callDot"></span><span class="st"></span></div>
+      <div id="callStatus"><span class="dot" id="callDot"></span><span class="st"></span><select id="callLang" class="langSel" onchange="setLang(this.value)" title="Language" style="margin-right:0"></select></div>
     </div>
     <div id="grid"></div>
     <div id="talk"></div>
@@ -751,12 +751,18 @@ function setLang(l) {
   lang = l;
   try { localStorage.setItem('vc-lang-' + (EN_SITE ? 'en' : 'id'), l); } catch {} // 记住本设备选择（2026-12-06：此前刻意不记忆，导致国内用户每次都要重选中文）
   applyLang();
+  // 12-11 业主：通话中也可改语言——先结束当前句（旧引擎不再继续吐旧语种），再把新 lang/dst 同步服务端（下一句生效）
+  if (joinedOnce && transport && !manualLeave) {
+    try { transport.send({ type: 'asr', end: true }); } catch {}
+    try { transport.send({ type: 'lang', lang: myLang(), dst: myDst() }); } catch {}
+  }
 }
 function applyLang() {
   const L = I18N[lang];
   document.documentElement.lang = lang === 'id' ? 'id' : lang === 'en' ? 'en' : lang === 'vi' ? 'vi' : 'zh-CN';
   document.title = L.docTitle;
   $('#langSelect').value = lang;
+  const cl = $('#callLang'); if (cl) cl.value = lang; // 通话中顶栏的语言下拉同步选中
   document.querySelectorAll('[data-i18n]').forEach(el => el.textContent = L[el.dataset.i18n]);
   document.querySelectorAll('[data-i18n-ph]').forEach(el => el.placeholder = L[el.dataset.i18nPh]);
   document.querySelectorAll('[data-i18n-title]').forEach(el => el.title = L[el.dataset.i18nTitle]);
@@ -1739,9 +1745,11 @@ const advEl = document.querySelector('details.adv'); // 高级设置折叠状态
 if (localStorage.getItem('vc-adv') === '1') advEl.open = true;
 advEl.addEventListener('toggle', () => localStorage.setItem('vc-adv', advEl.open ? '1' : '0'));
 // 界面语言下拉按站点裁剪：主站只有 中/印尼，英文站只有 中/英（applyLang 会回填选中值）
-$('#langSelect').innerHTML = EN_SITE
+const langOptsHtml = EN_SITE
   ? '<option value="zh">中文</option><option value="en">English</option><option value="vi">Việt</option>'
   : '<option value="zh">中文</option><option value="id">Indonesia</option>';
+$('#langSelect').innerHTML = langOptsHtml;
+$('#callLang').innerHTML = langOptsHtml; // 通话中顶栏同款下拉（12-11 业主：通话中可改语言）
 loadDevices();
 applyLang();
 // 免密分享链接自动进房（2026-12-09 业主）：带 invite 令牌打开→房间/名字已自动填好，直接触发进房，
