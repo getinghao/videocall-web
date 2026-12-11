@@ -604,7 +604,7 @@ function applyLang() {
 const params = new URLSearchParams(location.search);
 if (params.get('room')) $('#roomInput').value = params.get('room').trim().toUpperCase();
 if (params.get('name')) $('#nameInput').value = params.get('name').slice(0, 24);
-let inviteToken = params.get('invite') || ''; // 有令牌则进房免密（1 小时失效，后端校验）
+let inviteToken = params.get('invite') || ''; // 有令牌则进房免密（24 小时失效，后端校验）
 const savedPass = localStorage.getItem('vc-pass');
 if (savedPass) $('#passInput').value = savedPass;
 
