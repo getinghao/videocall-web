@@ -4,8 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <!-- 地理导流脚本已于 2026-12-06 暂时移除（用户要求），原文与恢复方法见迁移报告第十节 -->
-<!-- 云信 NERTC SDK script 已于 2026-12-11 移除（引擎已全量切火山，此 1.4MB 属死重、纯耗国际带宽）；
-     页面内 NERTC 休眠代码均有 window.NERTC 守卫不会执行。回滚=恢复本行 + 服务端 NERTC env -->
+<!-- 媒体引擎 SDK 按需动态加载（见 loadVolcSdk）；旧备用引擎的静态 script 标签已于 2026-12-11 移除（1.4MB 死重、纯耗国际带宽） -->
 <title>视频通话</title>
 <style>
 :root{
@@ -196,7 +195,6 @@ body.incall header{display:none}
   </div>
 </main>
 <div id="toast"></div>
-<div id="nertcInit" style="display:none"></div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -328,23 +326,19 @@ let lang = (function () {
 const t = k => I18N[lang][k];
 
 let ws = null, selfId = null, room = '';
-// 会话密钥（2026-12-07 安全加固）：进房时服务端下发，轮询 send/fetch/leave 带 stk、换 NERTC token 带 tk
+// 会话密钥（2026-12-07 安全加固）：进房时服务端下发，轮询 send/fetch/leave 带 stk、换 RTC token 带 tk
 let selfStk = '', selfNtk = '';
 let myName = '', myPass = '';
 let transport = null; // {mode:'ws'|'poll', send(obj), close()}
 let peerGoneTimer = null; // 最后一个对端离开后延迟回大厅的定时器（对方重连回来则取消）
 // 自动重连状态：joinedOnce=曾成功进房（区分"首次加入失败回大厅"与"通话中断线重连"）
 let joinedOnce = false, manualLeave = false, reconnTimer = null, reconnN = 0;
-// ---------- NERTC 媒体引擎（网易云信 SFU 中转，替代 P2P+自建 TURN；UI/信令/字幕全部复用） ----------
-// 服务端 joined 带 nertc:{channel} 且本机 SDK 加载成功时启用；本地推流直接注入现有 getUserMedia 轨道
-// （audioSource/videoSource），因此静音、关摄像头、字幕取麦克风音等全部原样生效。
-let nertcClient = null, nertcStream = null, myNuid = 0, nertcMode = false;
+// ---------- RTC 媒体引擎（火山引擎 SFU 中转；UI/信令/字幕全部复用） ----------
 // 按需入会（2026-12-06，计费治理）：SFU 按"在频道人数×分钟"计费，旧版进房即 join——独自等人/对方挂断后页面挂着/切后台，全在烧分钟数。
-// 现在：有对端才 join；最后一个对端离开即 leave；信令断连>60s 即 leave；页面卸载兜底 leave。nertcMode 仍同步置位（addPeer 走 cell-only 分支不受懒加入影响）
-// 2026-12-07 双引擎化：joined 带 nertc=网易 NERTC（默认）或 rtc.engine=volc（火山，env RTC_ENGINE=volc 才下发）；生命周期闸门共用
-let nertcCfg = null, nertcStarting = false, nertcDropTimer = null;
+// 现在：有对端才 join；最后一个对端离开即软退频；信令断连>60s 即退；页面卸载兜底退。
+let myNuid = 0, rtcStarting = false, rtcDropTimer = null;
 let volcCfg = null, volcEngine = null, volcMode = false;
-let soloOut = false; // 12-10 软退频：对端全走→只 leaveRoom 停计费，引擎/采集保活（预览不黑）；重进走 volcRejoin；stopNertc 硬清理时复位
+let soloOut = false; // 12-10 软退频：对端全走→只 leaveRoom 停计费，引擎/采集保活（预览不黑）；重进走 volcRejoin；stopRtc 硬清理时复位
 let pendingSoloLeave = false; // 12-10 优化：软退频撞上"正在入房中"时不打断 joinRoom（打断=引擎报废重建，慢~1s），挂起等入房完成立即补退
 function maybeDeferredSoloLeave() { // startVolc/volcRejoin 成功尾部调用
   if (!pendingSoloLeave) return;
@@ -352,14 +346,13 @@ function maybeDeferredSoloLeave() { // startVolc/volcRejoin 成功尾部调用
   if (peers.size > 0) { reportError('volc-defer-leave-cancelled(对端已回)'); return; } // 对端已回来，不用退了
   soloOut = true;
   try { volcEngine && volcEngine.leaveRoom(); } catch {}
-  if (nertcIdleTimer) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; }
+  if (rtcIdleTimer) { clearInterval(rtcIdleTimer); rtcIdleTimer = null; }
   reportError('volc-defer-solo-leave');
 }
 const nuidMap = new Map(); // SFU 数字 uid -> 成员 id
-function nertcActive() { return nertcMode || volcMode; }
-function rtcJoined() { return !!(nertcClient || volcEngine); }
-// 自动退计费 → stopNertc → nertcStream.close() 会连带停掉注入的麦克风/摄像头轨道（SDK 源码 close 停 audio.micTrack）。
-// 重进频道/重推流前必须检测死轨重新采集，否则对方听不到你、字幕采不到音（2026-12-07 修"没声音没字幕"回归）
+function rtcJoined() { return !!volcEngine; }
+// 自动退计费/重进频道前必须检测死轨重新采集（引擎销毁会连带停掉麦克风/摄像头轨道），
+// 否则对方听不到你、字幕采不到音（2026-12-07 修"没声音没字幕"回归）
 async function ensureLiveTracks() {
   const dead = (t) => !t || t.readyState !== 'live';
   if (!dead(micTrack) && !(camOn && dead(camTrack))) return;
@@ -373,250 +366,71 @@ async function ensureLiveTracks() {
   } catch (e) { reportError('rtc-reacquire-fail: ' + ((e && e.message) || e)); }
   if (wasSub) { try { await toggleSubs(); } catch {} }
 }
-// 翻转专用：NERTC close() 只杀注入麦轨（SDK 源码 close 停 audio.micTrack，videoSource 不停），
-// 相机刚冷启动过绝不能再 getMedia 重开一遍（iOS 相机交接 0.5~1.5s，是翻转慢的大头）→ 单独重采麦。
-// 失败才退回全量 ensureLiveTracks 兜底。字幕采麦依赖 micTrack，前后要停/起重挂。
-async function reacquireMicOnly() {
-  const wasSub = subOn;
-  if (wasSub) stopSubs();
-  try {
-    const micId = $('#micSelect') && $('#micSelect').value ? $('#micSelect').value : undefined;
-    const s = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: micId ? { exact: micId } : undefined, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    const mt = s.getAudioTracks()[0];
-    if (mt) {
-      mt.enabled = micOn;
-      if (localStream) { localStream.getAudioTracks().forEach((t) => { try { t.stop(); } catch {} localStream.removeTrack(t); }); localStream.addTrack(mt); }
-      micTrack = mt;
-    }
-  } catch (e) {
-    reportError('mic-reacquire-fail: ' + ((e && e.message) || e) + ' → 全量重采兜底');
-    if (wasSub) { try { await toggleSubs(); } catch {} } // 先恢复字幕再走全量（其内部会再停再起）
-    await ensureLiveTracks();
-    return;
-  }
-  if (wasSub) { try { await toggleSubs(); } catch {} }
-}
-function maybeStartNertc() {
-  if (nertcStarting || peers.size === 0) return; // 房间里没人才不 join
+function maybeStartRtc() {
+  if (rtcStarting || peers.size === 0) return; // 房间里没人才不 join
   if (soloOut && volcEngine) { // 软退频中有人回来 → 原引擎重进（采集未断，无黑屏）；失败退回全量重建
-    nertcStarting = true;
-    volcRejoin().catch((e) => { reportError('volc-rejoin-fail: ' + ((e && e.message) || e) + ' → 全量重进'); soloOut = false; stopNertc(); return startVolc(volcCfg); })
-      .then(() => { nertcStarting = false; nertcArmIdle(); });
+    rtcStarting = true;
+    volcRejoin().catch((e) => { reportError('volc-rejoin-fail: ' + ((e && e.message) || e) + ' → 全量重进'); soloOut = false; stopRtc(); return startVolc(volcCfg); })
+      .then(() => { rtcStarting = false; armIdleWatch(); });
     return;
   }
   if (volcMode && volcCfg && !volcEngine) {
-    nertcStarting = true;
-    startVolc(volcCfg).catch(() => {}).then(() => { nertcStarting = false; nertcArmIdle(); });
-    return;
-  }
-  if (nertcMode && nertcCfg && !nertcClient) {
-    nertcStarting = true;
-    startNertc(nertcCfg).catch(() => {}).then(() => { nertcStarting = false; nertcArmIdle(); });
+    rtcStarting = true;
+    startVolc(volcCfg).catch(() => {}).then(() => { rtcStarting = false; armIdleWatch(); });
   }
 }
-function nertcSoloLeave() { // 对端全走/信令失联 → 退频道停止计费；保留引擎标志，有人回来 maybeStartNertc 自动重进
+function rtcSoloLeave() { // 对端全走/信令失联 → 退频道停止计费；保留引擎标志，有人回来 maybeStartRtc 自动重进
   if (!rtcJoined() || soloOut) return;
   reportError('rtc-solo-leave');
   if (volcEngine) {
-    // 12-10 二修（业主真机："挂断后短暂黑屏再出预览"）：火山内部采集下 stopNertc 连相机/麦一起停，
+    // 12-10 二修（业主真机："挂断后短暂黑屏再出预览"）：火山内部采集下 stopRtc 连相机/麦一起停，
     // 重采也有 ~1s 闪烁。改软退频——只 leaveRoom 停计费，引擎与采集保活：本端保持"等待朋友进入"的
     // 预览画面零中断；对端回来 volcRejoin 原引擎重进（比全量重建快且无黑屏）。挂断/断线重连/关页仍走
-    // stopNertc 硬清理释放设备；离频道期间停计费看门狗（无费可停），重进时 nertcArmIdle 重新武装。
-    if (nertcStarting) { pendingSoloLeave = true; reportError('rtc-solo-leave-deferred'); return; } // 正在入房中：别打断，完成后补退（见 maybeDeferredSoloLeave）
+    // stopRtc 硬清理释放设备；离频道期间停计费看门狗（无费可停），重进时 armIdleWatch 重新武装。
+    if (rtcStarting) { pendingSoloLeave = true; reportError('rtc-solo-leave-deferred'); return; } // 正在入房中：别打断，完成后补退（见 maybeDeferredSoloLeave）
     soloOut = true;
     try { volcEngine.leaveRoom(); } catch {}
-    if (nertcIdleTimer) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; }
-    return;
+    if (rtcIdleTimer) { clearInterval(rtcIdleTimer); rtcIdleTimer = null; }
   }
-  stopNertc();
-  if (nertcCfg && window.NERTC) nertcMode = true;
-  ensureLiveTracks().catch(() => {}); // NERTC 注入模式：只死注入麦轨，重采恢复字幕麦（相机本就是自有轨不受影响）
 }
 // 计费看门狗（2026-12-07，账单 7460 分钟 vs 真实 278 分钟视频的根治）：
 // SFU 音频按"在房时长"计费——独自在频道、页面被系统冻结、重连后对方没回来，都会持续烧分钟。
-// 规则：有对端但自己麦克风连续静音 > NERTC_IDLE_MS（默认 5 分钟）→ 退频道；有人说话立刻重进（预卷防丢字）。
-const NERTC_IDLE_MS = 2 * 60000; // 业主 1208：5 分钟太长，改 2 分钟无语音即退频道
+// 规则：有对端但自己麦克风连续静音 > RTC_IDLE_MS（默认 5 分钟）→ 退频道；有人说话立刻重进（预卷防丢字）。
+const RTC_IDLE_MS = 2 * 60000; // 业主 1208：5 分钟太长，改 2 分钟无语音即退频道
 const VOL_VOICE_MIN = 35;         // 音量判"有人说话"阈值（0-100 拟合刻度）；旧值 10 会被环境底噪长期误判为有声→永不超时
-let nertcIdleTimer = null, nertcLastVoice = 0, volPeak = 0; // volPeak：本 tick 内峰值音量（诊断真实底噪用）
-function nertcArmIdle() {
-  clearInterval(nertcIdleTimer); nertcIdleTimer = null;
+let rtcIdleTimer = null, rtcLastVoice = 0, volPeak = 0; // volPeak：本 tick 内峰值音量（诊断真实底噪用）
+function armIdleWatch() {
+  clearInterval(rtcIdleTimer); rtcIdleTimer = null;
   if (!rtcJoined() || peers.size === 0) return; // 独自一人不应在频道里（上面的独走逻辑负责），无需看门
-  nertcLastVoice = Date.now();
-  nertcIdleTimer = setInterval(() => {
-    if (!rtcJoined()) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; return; }
-    if (peers.size === 0) { clearInterval(nertcIdleTimer); nertcIdleTimer = null; nertcSoloLeave(); return; }
+  rtcLastVoice = Date.now();
+  rtcIdleTimer = setInterval(() => {
+    if (!rtcJoined()) { clearInterval(rtcIdleTimer); rtcIdleTimer = null; return; }
+    if (peers.size === 0) { clearInterval(rtcIdleTimer); rtcIdleTimer = null; rtcSoloLeave(); return; }
     // 1208 补漏：旧版字幕关闭时直接续命跳过（当时没有语音信号源）→"字幕关+对方在房+屏幕亮"整夜烧分钟
     //（火山 12-07 深夜账单实锤：两台挂 7.7 小时）。现语音信号=引擎音量检测（双引擎已接线）+ 字幕 VAD + 屏幕触摸，
     // 三者任一有动静都续命，不再按 subOn 旁路。
-    reportError('idle-tick 静音' + Math.round((Date.now() - nertcLastVoice) / 1000) + 's 峰值音量=' + volPeak + '/' + VOL_VOICE_MIN + ' subOn=' + (typeof subOn !== 'undefined' ? subOn : '?'));
+    reportError('idle-tick 静音' + Math.round((Date.now() - rtcLastVoice) / 1000) + 's 峰值音量=' + volPeak + '/' + VOL_VOICE_MIN + ' subOn=' + (typeof subOn !== 'undefined' ? subOn : '?'));
     volPeak = 0;
-    if (Date.now() - nertcLastVoice > NERTC_IDLE_MS) {
-      reportError('rtc-idle-leave: 静音 ' + Math.round((Date.now() - nertcLastVoice) / 1000) + 's，退频道省计费');
-      stopNertc();
-      if (volcCfg) volcMode = true;
-      if (nertcCfg && window.NERTC) nertcMode = true;
-      clearInterval(nertcIdleTimer); nertcIdleTimer = null;
+    if (Date.now() - rtcLastVoice > RTC_IDLE_MS) {
+      reportError('rtc-idle-leave: 静音 ' + Math.round((Date.now() - rtcLastVoice) / 1000) + 's，退频道省计费');
+      stopRtc();
+      if (volcCfg) volcMode = true; // stopRtc 清了引擎选型标志，这里复位（引擎已毁→下次开口走全量 startVolc）
+      clearInterval(rtcIdleTimer); rtcIdleTimer = null;
     }
   }, 30000);
 }
-async function startNertc(cfg) {
-  try {
-    // 诊断：抓 SDK 内部日志（走 console）回传服务器，排查"publish 成功但对端无流"
-    // 懒加入后 startNertc 可能多次执行——console 钩子只装一次，防止套娃叠加与重复回传
-    if (window.__nertcHooked) { /* 已装过，跳过 */ } else { window.__nertcHooked = true;
-    try {
-      try { NERTC.logger.setLogLevel(0); } catch {} // DEBUG=0（数字！传 'debug' 字符串会静默零输出）
-      const buf = [];
-      ['log', 'info', 'warn', 'error'].forEach((lv) => {
-        const old = console[lv].bind(console);
-        console[lv] = (...a) => {
-          try {
-            const line = a.map((x) => (typeof x === 'string' ? x : '')).join(' ');
-            if (/publish|join|role|audience|media|error|fail|producer|connect/i.test(line) && !/^\s*$/.test(line)) buf.push((lv[0] === 'l' ? 'I' : lv[0]) + ':' + line.slice(0, 150));
-          } catch {}
-          old(...a);
-        };
-      });
-      setTimeout(() => {
-        const uniq = [...new Set(buf)].filter((l) => /publish|role|audience|producer|fail|error|track|transport|mediasoup|connect|uninit|notr/i.test(l)).slice(0, 14);
-        uniq.forEach((l, i) => setTimeout(() => reportError('nertc-sdlog ' + i + ' ' + l.slice(0, 240)), i * 250));
-      }, 9000);
-    } catch {} }
-    const tj = await (await fetch('api/nertc/token?room=' + encodeURIComponent(room) + '&uid=' + myNuid + '&site=' + SITE + '&tk=' + encodeURIComponent(selfNtk))).json();
-    if (!tj.token) throw new Error('token 接口异常');
-    nertcClient = NERTC.createClient({ appkey: tj.appkey });
-    // 引擎级音量检测（1208 计费补漏）：字幕关闭时静音看门狗也必须有语音信号源，
-    // 否则"字幕关+对方在房+屏幕亮"能整夜烧在房分钟（火山 12-07 深夜账单实锤）
-    try { nertcClient.enableAudioVolumeIndicator(); } catch (e) { reportError('nertc-vol-ind-on: ' + e.message); }
-    nertcClient.on('volume-indicator', (list) => {
-      try {
-        if (!Array.isArray(list)) return;
-        let mx = 0; for (const u of list) { const v = u.volume || 0; if (v > mx) mx = v; }
-        if (mx > volPeak) volPeak = mx;
-        if (mx > VOL_VOICE_MIN) nertcLastVoice = Date.now();
-      } catch {}
-    });
-    nertcClient.on('stream-added', (e) => {
-      const u = e.stream.getId();
-      reportError('nertc-added uid=' + u + ' type=' + typeof u + ' map=' + [...nuidMap.keys()].join('/'));
-      const known = () => nuidMap.get(String(u)) || nuidMap.get(Number(u));
-      if (known()) { try { nertcClient.subscribe(e.stream); } catch (err) { reportError('nertc-sub: ' + err.message); } return; }
-      // uid 不在映射表：要么 peer-joined 信使比媒体事件晚到一瞬（合法，等它），
-      // 要么是对方刷新页面后旧会话没退成频道留下的幽灵流（0753 日志实锤）。
-      // 最多等 3s，映射表还没人就退订，别把幽灵流挂进格子。
-      let tries = 0;
-      const t = setInterval(() => {
-        if (known()) { clearInterval(t); try { nertcClient.subscribe(e.stream); } catch {} }
-        else if (++tries >= 10) { clearInterval(t); try { nertcClient.unsubscribe(e.stream); reportError('nertc-ghost-unsub uid=' + u); } catch {} }
-      }, 300);
-    });
-    nertcClient.on('stream-subscribed', (e) => {
-      const rid = String(e.stream.getId());
-      const id = nuidMap.get(rid) || nuidMap.get(Number(rid));
-      const p = id && peers.get(id);
-      reportError('nertc-subscribed uid=' + rid + ' type=' + e.mediaType + ' -> ' + (p ? 'cell ' + p.name : 'NO-MAP'));
-      if (!p) return;
-      const v = p.cell.querySelector('video');
-      if (v) v.remove(); // 直接移除占位 video：只是 display:none 的话 NERTC 可能复用这个隐藏元素导致"订阅成功但无画面"
-      try {
-        const pr = e.stream.play(p.cell, { audio: true, video: true, screen: false });
-        if (pr && pr.catch) pr.catch((err) => reportError('nertc-play-p: ' + (err && err.message)));
-      } catch (err) { reportError('nertc-play: ' + err.message); }
-      // NERTC 首帧后按包装层尺寸反复重排 video——不要动 video 本身（会互相打架），
-      // 而是把 video 的包装 div 撑满格子，让 NERTC 自己的布局算出全屏
-      const fixVids = () => {
-        p.cell.querySelectorAll('video').forEach((vv) => {
-          let w = vv.parentElement;
-          while (w && w !== p.cell) {
-            w.style.setProperty('position', 'absolute', 'important');
-            w.style.setProperty('left', '0', 'important');
-            w.style.setProperty('top', '0', 'important');
-            w.style.setProperty('width', '100%', 'important');
-            w.style.setProperty('height', '100%', 'important');
-            w = w.parentElement;
-          }
-          vv.muted = false; vv.playsInline = true;
-          if (vv.paused) vv.play().catch(() => {});
-        });
-      };
-      setTimeout(fixVids, 300);
-      // 兜底（2026-12-07 修"翻转后画面全黑"；0708 二次修：上一版 forEach 括号错位，
-      // setTimeout 实际 0ms 执行、ms 被 forEach 吞掉——play() 刚同步建的元素还在，检查必然空转，
-      // 随后 NERTC 把没出帧的元素清掉，黑屏无人接管。现改为真延迟 + "有元素但没活 track 也算死"）
-      if (e.mediaType === 'video') [150, 450, 1200].forEach((ms) => setTimeout(() => {
-        try {
-          if (!peers.get(id)) return; // 格子已回收
-          const isLive = (vv) => { const s = vv.srcObject; return !!(s && s.getVideoTracks && s.getVideoTracks().some((t) => t.readyState === 'live')); };
-          const vids = [...p.cell.querySelectorAll('video')];
-          if (vids.some(isLive)) return;
-          if (vids.length) vids.forEach((vv) => vv.remove()); // NERTC 留下的死元素（无 srcObject/轨已停）清掉
-          const vt = e.stream.getVideoTrack && e.stream.getVideoTrack();
-          if (!vt || vt.readyState !== 'live') { reportError('nertc-nofallback uid=' + rid + ' noVT@' + ms); return; }
-          const tracks = [vt];
-          try { const at = e.stream.getAudioTrack && e.stream.getAudioTrack(); if (at) tracks.push(at); } catch {}
-          const v = document.createElement('video');
-          v.autoplay = true; v.playsInline = true;
-          v.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover';
-          v.srcObject = new MediaStream(tracks);
-          p.cell.appendChild(v);
-          v.play().catch(() => {});
-          reportError('nertc-manual-attach uid=' + rid + ' ok@' + ms);
-        } catch (err) { reportError('nertc-manual-attach: ' + err.message); }
-      }, ms));
-      setTimeout(() => {
-        try {
-          fixVids();
-          const vs = [...p.cell.querySelectorAll('video')];
-          const ph = p.cell.querySelector('.placeholder');
-          reportError('nertc-dom cell=' + p.name + ' videos=' + vs.length +
-            ' [' + vs.map((vv) => vv.clientWidth + 'x' + vv.clientHeight + ' f:' + vv.videoWidth + 'x' + vv.videoHeight + ' p:' + (vv.paused ? 'P' : '▶') + ' rs:' + vv.readyState + ' so:' + (vv.srcObject ? (vv.srcObject.getVideoTracks()[0] ? vv.srcObject.getVideoTracks()[0].readyState : 'noVT') : 'null')).join(' | ') + ']' +
-            ' ph=' + (ph ? getComputedStyle(ph).display : '-') + ' cellVis=' + (p.cell.offsetParent !== null));
-        } catch (e) { reportError('nertc-dom-err ' + e.message); }
-      }, 1600);
-      const dot = p.cell.querySelector('.tag .dot');
-      if (dot) dot.className = 'dot ok';
-      setPlaceholder(p.cell, false);
-    });
-    nertcClient.on('stream-removed', (e) => { const id = nuidMap.get(String(e.stream && e.stream.getId())); if (id && peers.get(id)) setPlaceholder(peers.get(id).cell, true); });
-    nertcClient.on('connection-state-change', (prev, cur) => { if (cur && (cur.curState === 'ERROR' || cur.curState === 'DISCONNECTED') && joinedOnce && !manualLeave) reportError('nertc-conn: ' + JSON.stringify(cur)); });
-    await nertcClient.join({ channelName: cfg.channel, uid: myNuid, token: tj.token });
-    // 注入我们已采集的轨道（避免释放后 NERTC 二次抢摄像头——iOS 会拿到 live 但不出帧的轨道）。
-    // 关键三件套（5.8.35 实测）：createStream 必须带 client+uid，且必须 await init()，否则流一直 UNINIT
-    try { await mediaReady; } catch {}
-    await ensureLiveTracks(); // 自动退计费重进时轨道可能已被 close() 停掉
-    for (const p of peers.values()) if (p.nuid) nuidMap.set(String(p.nuid), p.id); // stopNertc 清了映射，重进前按在册对端重建（否则 stream-subscribed NO-MAP 无画面）
-    nertcStream = NERTC.createStream({
-      audio: !!micTrack, video: !!camTrack,
-      audioSource: micTrack || undefined, videoSource: camTrack || undefined,
-      client: nertcClient, uid: myNuid
-    });
-    await nertcStream.init();
-    let ia = null, iv = null;
-    try { ia = nertcStream.getAudioTrack ? nertcStream.getAudioTrack() : null; iv = nertcStream.getVideoTrack ? nertcStream.getVideoTrack() : null; } catch {}
-    reportError('nertc-init a=' + (ia ? ia.readyState : 'null') + ' v=' + (iv ? iv.readyState : 'null'));
-    await nertcClient.publish(nertcStream);
-    reportError('nertc-live channel=' + cfg.channel + ' uid=' + myNuid + ' cam=' + !!camTrack + ' mic=' + !!micTrack);
-  } catch (e) {
-    nertcClient = null; nertcStream = null; nertcMode = false;
-    reportError('nertc: ' + (e.message || JSON.stringify(e)));
-    toastMsg('音视频中转连接失败，请挂断后重试', true);
-  }
-}
-function stopNertc() {
-  try { nertcStream && nertcStream.close && nertcStream.close(); } catch {}
-  try { nertcClient && nertcClient.leave(); } catch {}
-  try { nertcClient && nertcClient.destroy(); } catch {}
-  nertcClient = null; nertcStream = null; nuidMap.clear(); nertcMode = false;
-  clearInterval(nertcIdleTimer); nertcIdleTimer = null; // 退出即停看门狗
+function stopRtc() {
+  nuidMap.clear();
+  clearInterval(rtcIdleTimer); rtcIdleTimer = null; // 退出即停看门狗
   try { if (volcEngine) { volcEngine.stopAudioCapture(); volcEngine.stopVideoCapture(); } } catch {}
   try { volcEngine && volcEngine.leaveRoom(); } catch {}
   try { volcEngine && VERTC.destroyEngine(volcEngine); } catch {}
   volcEngine = null; volcMode = false; soloOut = false; pendingSoloLeave = false; // 硬清理=软退频/挂起补退状态全终结
 }
-// ---------- 火山引擎 RTC（2026-12-07 准备，joined 带 rtc.engine=volc 才启用；默认线上仍是 NERTC） ----------
-// 与 NERTC 的关键差异：Web SDK 不支持注入外部轨道（startVideoCapture 只收 deviceId），
+// ---------- 火山引擎 RTC（唯一媒体引擎） ----------
+// Web SDK 不支持注入外部轨道（startVideoCapture 只收 deviceId），
 // 所以 volc 模式 = 释放自有采集 → Volc 内部采集（指定大厅选过的设备）→ getLocalStreamTrack 把轨道接回
-// 本地预览/静音按钮/字幕采麦。UI、信令、字幕、历史、计费闸门全部复用，零改动。
+// 本地预览/静音按钮/字幕采麦。UI、信令、字幕、历史、计费闸门全部复用。
 let volcSdkPromise = null;
 function loadVolcSdk() {
   if (window.VERTC) return Promise.resolve();
@@ -667,14 +481,14 @@ async function startVolc(cfg) {
     volcEngine.on('onError', (e) => reportError('volc-err: ' + JSON.stringify(e).slice(0, 200)));
     for (const p of peers.values()) if (p.nuid) nuidMap.set(String(p.nuid), p.id); // 重进场景 nuidMap 已被清空，按在册对端重建（否则远端流 NO-MAP）
     await volcEngine.joinRoom(tj.token, tj.room, { userId: tj.uid }, { isAutoPublish: false, isAutoSubscribeAudio: true, isAutoSubscribeVideo: true });
-    // 引擎级音量检测（1208 计费补漏，与 NERTC 对称）：字幕关闭时静音看门狗也要有语音信号源
+    // 引擎级音量检测（1208 计费补漏）：字幕关闭时静音看门狗也要有语音信号源
     try { volcEngine.setAudioVolumeIndicationInterval(500); } catch (e) { reportError('volc-vol-ind-on: ' + e.message); }
     volcEngine.on('onAudioVolumeIndication', (e) => {
       try {
         if (!e || !Array.isArray(e.speakers)) return;
         let mx = 0; for (const s of e.speakers) { const v = s.volume || 0; if (v > mx) mx = v; }
         if (mx > volPeak) volPeak = mx;
-        if (mx > VOL_VOICE_MIN) nertcLastVoice = Date.now();
+        if (mx > VOL_VOICE_MIN) rtcLastVoice = Date.now();
       } catch {}
     });
     // Volc 内部采集（沿用大厅选过的设备 id；无选择时传 undefined 用默认）
@@ -696,7 +510,7 @@ async function startVolc(cfg) {
     maybeDeferredSoloLeave(); // 入房期间对端走了又没打断成功→现在补软退（引擎留热）
   } catch (e) {
     // 12-10 修复（真机抓出"双方都在房却互相看不见"）：这里绝不能清 volcMode——它表示"本通话走火山引擎"，
-    // 不是"已连接"。清了之后 maybeStartNertc 的 (volcMode && volcCfg && !volcEngine) 永假，对端回来也再不重连。
+    // 不是"已连接"。清了之后 maybeStartRtc 的 (volcMode && volcCfg && !volcEngine) 永假，对端回来也再不重连。
     // 触发场景：对端进房后几秒内离开 → 软退频 leaveRoom 打断进行中的 joinRoom（报 leave_room）→ 进本 catch。
     try { if (volcEngine) VERTC.destroyEngine(volcEngine); } catch {} // 半途引擎销毁，防双引擎泄漏
     volcEngine = null; soloOut = false; pendingSoloLeave = false;
@@ -844,8 +658,8 @@ const LANG_HINT = EN_SITE
 const myDst = () => EN_SITE ? (myLang() === 'zh' ? 'en' : 'zh') : (myLang() === 'id' ? 'zh' : 'id');
 // 房间命名空间：两站同名房间互不相通（服务端 roomKey）
 const SITE = EN_SITE ? 'en' : 'id';
-// 临时测试入口（2026-12-07 业主要求"测试完全按正式界面"）：URL 带 ?rtc=volc 即整个正式应用跑火山媒体引擎；
-// 双方都要带此参数（不同 URL = 不同 SFU，媒体不通）；不带 = 照旧 NERTC，普通用户无感知
+// 会话引擎偏好（2026-12-07 引入）：URL 带 ?rtc=volc 显式声明走火山；现服务端默认即火山（RTC_ENGINE=volc），
+// 双方参数需一致（不同 SFU 媒体不通）；普通用户无感知
 const RTC_PREF = (new URLSearchParams(location.search).get('rtc') || '') === 'volc' ? 'volc' : '';
 // 浏览器指纹：本机 localStorage 持久 ID，服务端"同名去重"必须昵称+指纹同时命中才判定同一人（防两台设备撞名互踢）
 const DEVFP = (() => {
@@ -1027,18 +841,18 @@ function scheduleReconn(now) {
   }
   setStatus('err', 'stReconn');
   const st = $('#statusText'); if (st) st.textContent = t('stReconn') + ' (' + reconnN + ')';
-  // 信令断了还在 NERTC 频道里干等 >60s → 先退频道（重连成功后 addPeer 会自动再入会）
-  if (rtcJoined() && !nertcDropTimer) nertcDropTimer = setTimeout(() => {
-    nertcDropTimer = null;
-    if (rtcJoined()) { reportError('rtc-drop: signaling down >60s'); nertcSoloLeave(); }
+  // 信令断了还在 RTC 频道里干等 >60s → 先退频道（重连成功后 addPeer 会自动再入会）
+  if (rtcJoined() && !rtcDropTimer) rtcDropTimer = setTimeout(() => {
+    rtcDropTimer = null;
+    if (rtcJoined()) { reportError('rtc-drop: signaling down >60s'); rtcSoloLeave(); }
   }, 60000);
 }
 function doReconn() {
   reconnTimer = null;
   if (manualLeave || !joinedOnce) return;
-  // 重连前**必须退 NERTC 频道**（2026-12-07 计费修复）：旧版只清 peers 不退频道，重连后对方没回来
+  // 重连前**必须退 RTC 频道**（2026-12-07 计费修复）：旧版只清 peers 不退频道，重连后对方没回来
   // 客户端就永远挂在频道里按"在房时长"计费——这是 12-06 音频 7460 分钟的主因之一
-  if (rtcJoined()) { reportError('rtc-reconn-leave'); stopNertc(); if (volcCfg) volcMode = true; if (nertcCfg && window.NERTC) nertcMode = true; }
+  if (rtcJoined()) { reportError('rtc-reconn-leave'); stopRtc(); if (volcCfg) volcMode = true; }
   // 清掉旧连接与所有 peer 格子（重进房后按新 joined/peer-joined 重建）
   if (ws) { ws.onclose = null; ws.onmessage = null; try { ws.close(); } catch {} ws = null; }
   transport = null;
@@ -1049,7 +863,7 @@ function doReconn() {
   connectWs(); // 重连后 auth-ok → enterRoom → join，'joined' 里复位退避计数
 }
 // 手机切后台回前台 / 网络恢复：连接已死则立即重连，不等退避
-// 另（计费）：切后台 > 2 分钟 → 主动退 NERTC 频道。iOS 会冻结页面 JS（计时器/心跳都停），但浏览器网络栈
+// 另（计费）：切后台 > 2 分钟 → 主动退 RTC 频道。iOS 会冻结页面 JS（计时器/心跳都停），但浏览器网络栈
 // 仍自动回 WS pong，服务端以为人还在、对方也保持频道 → 两边一起烧分钟。回前台有对端则自动重进。
 let bgTimer = null;
 // 把自己的前后台状态广播给对方（驱动对端"没人看就暂停识别"的计费优化）；逐 peer 发（服务端 relay 按 to 投递）
@@ -1059,18 +873,17 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     if (rtcJoined() && !bgTimer) bgTimer = setTimeout(() => {
       bgTimer = null;
-      if (document.visibilityState === 'hidden' && rtcJoined()) { reportError('rtc-bg-leave: 后台超时退频道'); nertcSoloLeave(); }
+      if (document.visibilityState === 'hidden' && rtcJoined()) { reportError('rtc-bg-leave: 后台超时退频道'); rtcSoloLeave(); }
     }, 120000);
   } else {
     if (bgTimer) { clearTimeout(bgTimer); bgTimer = null; }
     if (joinedOnce && !manualLeave && (!transport || (ws && ws.readyState !== 1))) scheduleReconn(true);
-    else if (nertcActive() && (soloOut || !rtcJoined()) && peers.size > 0) maybeStartNertc(); // 回前台且有人在：自动回频道（soloOut=引擎活着但软退频中，rtcJoined 仍为 true 也要触发）
+    else if (volcMode && (soloOut || !rtcJoined()) && peers.size > 0) maybeStartRtc(); // 回前台且有人在：自动回频道（soloOut=引擎活着但软退频中，rtcJoined 仍为 true 也要触发）
   }
 });
 window.addEventListener('online', () => { if (joinedOnce && !manualLeave && (!transport || (ws && ws.readyState !== 1))) scheduleReconn(true); });
-// 页面被关/被杀兜底：显式退 NERTC 频道（浏览器杀进程不一定来得及断 WS，别让频道分钟数悬着计费）
-// 用 leave+destroy 彻底释放（只 leave 的话 bfcache 恢复后 SDK 内部状态错乱，可能残留一个幽灵会话继续计费）
-window.addEventListener('pagehide', () => { if (nertcClient) { try { nertcClient.leave(); } catch {} try { nertcClient.destroy(); } catch {} } if (volcEngine) { try { volcEngine.leaveRoom(); } catch {} } });
+// 页面被关/被杀兜底：显式退 RTC 频道（浏览器杀进程不一定来得及断 WS，别让频道分钟数悬着计费）
+window.addEventListener('pagehide', () => { if (volcEngine) { try { volcEngine.leaveRoom(); } catch {} } });
 
 async function startPoll() {
   setStatus('warn', 'stConnecting');
@@ -1089,9 +902,8 @@ async function startPoll() {
   ws = null;
   myNuid = j.nuid || 0;
   for (const p of j.peers) if (p.nuid) nuidMap.set(String(p.nuid), p.id);
-  if (j.nertc && window.NERTC && !nertcMode) { nertcMode = true; nertcCfg = j.nertc; } // 懒加入：等 addPeer 触发（轮询模式下已有对端会经 peer-joined 消息补上）
-  if (j.rtc && j.rtc.engine === 'volc' && !volcCfg) { volcMode = true; volcCfg = j.rtc; } // 火山引擎（RTC_ENGINE=volc 时服务端下发 rtc 字段）
-  if (nertcDropTimer) { clearTimeout(nertcDropTimer); nertcDropTimer = null; }
+  if (j.rtc && j.rtc.engine === 'volc' && !volcCfg) { volcMode = true; volcCfg = j.rtc; } // 火山引擎（服务端下发 rtc 字段；懒加入等 addPeer 触发入会）
+  if (rtcDropTimer) { clearTimeout(rtcDropTimer); rtcDropTimer = null; }
   // 轮询发送队列：失败保序重试（1.2s 退避）；asr 音频积压>30 丢最旧保实时；信令(offer/answer/ice)绝不丢
   const pollQ = []; let pollBusy = false;
   const pump = () => {
@@ -1184,10 +996,9 @@ async function handleSignal(msg) {
       myNuid = msg.nuid || 0;
       for (const p of msg.peers) if (p.nuid) nuidMap.set(String(p.nuid), p.id);
       setStatus('ok', 'stConnected');
-      if (msg.nertc && window.NERTC && !nertcMode) { nertcMode = true; nertcCfg = msg.nertc; } // 媒体走网易 NERTC 中转（同步置标志，addPeer 走 cell-only 分支；入会懒执行）
-      if (msg.rtc && msg.rtc.engine === 'volc' && !volcCfg) { volcMode = true; volcCfg = msg.rtc; } // 火山引擎
-      if (nertcDropTimer) { clearTimeout(nertcDropTimer); nertcDropTimer = null; } // 信令恢复，取消"断线退频道"看门狗
-      for (const p of msg.peers) addPeer(p.id, p.name, p.nuid); // 对端列表（addPeer 内 maybeStartNertc：有人才会真入会推流）
+      if (msg.rtc && msg.rtc.engine === 'volc' && !volcCfg) { volcMode = true; volcCfg = msg.rtc; } // 火山引擎（同步置标志，addPeer 走 cell-only 分支；入会懒执行）
+      if (rtcDropTimer) { clearTimeout(rtcDropTimer); rtcDropTimer = null; } // 信令恢复，取消"断线退频道"看门狗
+      for (const p of msg.peers) addPeer(p.id, p.name, p.nuid); // 对端列表（addPeer 内 maybeStartRtc：有人才会真入会推流）
       break;
     }
     case 'peer-joined':
@@ -1233,7 +1044,7 @@ function addPeer(id, name, nuid) {
   peers.set(id, p);
   if (nuid) nuidMap.set(String(nuid), id);
   updateCount();
-  maybeStartNertc(); // 第一个对端出现才入会（计费治理）
+  maybeStartRtc(); // 第一个对端出现才入会（计费治理）
   sendVis(); // 新对端不知道我是否在前台，立即同步（对方后台时我暂停识别推流）
   return p;
 }
@@ -1245,7 +1056,7 @@ function removePeer(id) {
   peers.delete(id);
   talkPend.delete(id); // 该说话人的未完成草稿气泡封口（若再来他的迟到消息会开新气泡）
   updateCount();
-  if (peers.size === 0) nertcSoloLeave(); // 对方是唯一的人且走了：立刻退出 NERTC 频道停止计费
+  if (peers.size === 0) rtcSoloLeave(); // 对方是唯一的人且走了：立刻软退频停止计费
 }
 
 // ---------- 画面 ----------
@@ -1270,27 +1081,6 @@ function makeCell(id, name, local) {
   grid.appendChild(cell);
   return cell;
 }
-
-// NERTC 首帧后按 0 尺寸包装层反复重排 video——持续把包装链撑满格子（不动 video 本身，避免和 SDK 布局器互相打架）
-setInterval(() => {
-  if (!nertcMode) return;
-  for (const p of peers.values()) {
-    p.cell.querySelectorAll('video').forEach((vv) => {
-      let w = vv.parentElement;
-      while (w && w !== p.cell) {
-        if (w.style.getPropertyValue('width') !== '100%') {
-          w.style.setProperty('position', 'absolute', 'important');
-          w.style.setProperty('left', '0', 'important');
-          w.style.setProperty('top', '0', 'important');
-          w.style.setProperty('width', '100%', 'important');
-          w.style.setProperty('height', '100%', 'important');
-        }
-        w = w.parentElement;
-      }
-      if (vv.paused) vv.play().catch(() => {});
-    });
-  }
-}, 900);
 
 function setPlaceholder(cell, show) {
   const ph = cell.querySelector('.placeholder');
@@ -1350,7 +1140,7 @@ function updateCount() {
 //（独自等人零计费无需挂断；字幕关闭时没有语音信号可判，交给后台2分钟/静音看门狗等其他闸门）
 const IDLE_HANGUP_MS = 60000;
 let idleActTs = 0, idleWatch = null;
-function actPing() { idleActTs = Date.now(); nertcLastVoice = Date.now(); } // 触摸屏幕同时给 5 分钟静音看门狗续命（纯看不说话的视频通话不被误退）
+function actPing() { idleActTs = Date.now(); rtcLastVoice = Date.now(); } // 触摸屏幕同时给 5 分钟静音看门狗续命（纯看不说话的视频通话不被误退）
 document.addEventListener('pointerdown', () => { if (joinedOnce && !manualLeave) actPing(); }); // 触摸屏幕=人在看
 function startIdleWatch() {
   actPing();
@@ -1446,43 +1236,7 @@ async function switchCamera() {
   camTrack = nt;
   if (localStream) { if (old) localStream.removeTrack(old); localStream.addTrack(nt); }
   renderLocal(); // 提前刷新本地预览（不等重推流完成，自己这边先不黑）
-  if (nertcActive() && nertcClient && nertcStream) {
-    { const cs = $('#camSelect'); if (newDevId && [...cs.options].some((o) => o.value === newDevId)) cs.value = newDevId; } // 大厅选择器同步到目标摄像头
-    // 快路径（1208 逐步计时实锤：init() 要 6-8s 是翻转慢的大头，相机/麦/publish 都 <300ms）：
-    // 用 SDK 的 Stream.replaceTrack 在引擎内换发送轨——不 close、不 init、不重推，远端订阅无缝续上新画面（连黑屏都没有）。
-    // 校验：换轨后流里的视频轨必须已是新相机（deviceId 命中或同一 track），否则视为失败走慢路径，绝不静默卡旧画面。
-    let fast = false;
-    try {
-      if (typeof nertcStream.replaceTrack === 'function') {
-        nertcStream.replaceTrack({ track: nt, mediaType: 'video', external: true });
-        const cur = nertcStream.getVideoTrack && nertcStream.getVideoTrack();
-        const curDev = cur && cur.getSettings && cur.getSettings().deviceId;
-        fast = (cur === nt) || (!!newDevId && curDev === newDevId);
-        reportError('nertc-flip: replaceTrack 快路径 ' + (fast ? 'OK' : '校验未过→重推流') + ' facing=' + target + ' 耗时=' + (Date.now() - tIn) + 'ms');
-      }
-    } catch (e) { reportError('nertc-flip-replaceTrack: ' + ((e && e.message) || e) + ' → 重推流兜底'); fast = false; }
-    if (!fast) {
-      // 慢路径：退流→close→重采麦→重建流→init→重推。
-      // ⚠ close() 必须保留（2026-12-08 实锤）：不 close 旧流，SDK 不发新流通知，对方永远收不到 stream-added=永久黑屏
-      try {
-        const t0 = Date.now();
-        await nertcClient.unpublish(nertcStream);
-        const t1 = Date.now();
-        nertcStream.close();
-        await reacquireMicOnly(); // 只重采麦（close 杀麦轨），不再重开相机
-        const t2 = Date.now();
-        if (!nertcClient) throw new Error('已离房，取消重推'); // 竞态：中途对方离开触发 stopNertc
-        nertcStream = NERTC.createStream({ audio: !!micTrack, video: !!camTrack, audioSource: micTrack || undefined, videoSource: camTrack || undefined, client: nertcClient, uid: myNuid });
-        await nertcStream.init();
-        const t3 = Date.now();
-        if (!nertcClient) throw new Error('已离房，取消重推');
-        await nertcClient.publish(nertcStream);
-        const t4 = Date.now();
-        reportError('nertc-flip: 重推流成功 facing=' + target + ' dev=' + String(newDevId).slice(0, 10) +
-          ' | 点击→相机=' + (tGum0 - tIn) + ' 相机=' + tGum + (gumExact ? '' : '(ideal重试)') + ' unpublish=' + (t1 - t0) + ' 麦=' + (t2 - t1) + ' init=' + (t3 - t2) + ' publish=' + (t4 - t3) + ' 合计=' + (t4 - tIn) + 'ms');
-      } catch (e) { reportError('nertc-flip-repub: ' + ((e && e.message) || JSON.stringify(e))); }
-    }
-  }
+  // （火山翻转走上方 setVideoCaptureDevice 早退路径；此处通用换轨仅在引擎未接管时兜底本地预览）
   if (old) old.stop();
   renderLocal();
   toastMsg(t('camSwitched'));
@@ -1634,8 +1388,8 @@ function flushPcm() {
     }
   } else {
     subSilentMs = 0; subSpoke = true;
-    nertcLastVoice = Date.now(); actPing(); // 有人说话 → 计费看门狗续命 + 空闲挂断计时重置
-    if (!nertcClient && peers.size > 0) maybeStartNertc(); // 静音退频道后重新开口：立刻重进
+    rtcLastVoice = Date.now(); actPing(); // 有人说话 → 计费看门狗续命 + 空闲挂断计时重置
+    if (!rtcJoined() && peers.size > 0) maybeStartRtc(); // 静音退频道后重新开口：立刻重进
     if (subPreroll.length) { const pre = Int16Array.from(subPreroll); subPreroll = []; sendPcm(pre); }
   }
   sendPcm(pcm);
@@ -1675,8 +1429,8 @@ function leave() {
   clearTimeout(peerGoneTimer); peerGoneTimer = null; // 取消"对方离开回大厅"倒计时（手动挂断时别重复触发）
   hideHostBanner(); // 清房主离开横幅
   if (reconnTimer) { clearTimeout(reconnTimer); reconnTimer = null; }
-  if (nertcDropTimer) { clearTimeout(nertcDropTimer); nertcDropTimer = null; }
-  stopNertc(); nertcCfg = null; volcCfg = null;
+  if (rtcDropTimer) { clearTimeout(rtcDropTimer); rtcDropTimer = null; }
+  stopRtc(); volcCfg = null;
   stopSubs();
   if (transport) { transport.send({ type: 'leave' }); transport.close(); transport = null; }
   for (const p of peers.values()) p.cell.remove();
