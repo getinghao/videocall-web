@@ -602,6 +602,13 @@ async function handlePoll(req, res) {
     if (src && body.stk !== src.stk) return json({ ok: false }); // 必须是成员本人：堵住"知道 clientId 就冒名注入 SDP/搅乱通话"
     const d = body.data || {};
     if (src && d.type === 'asr') { src.ts = Date.now(); handleAsr(rkey, src, d); return json({ ok: true }); }
+    if (src && d.type === 'lang') { // 12-11 通话中改语言（轮询通道，同 ws 侧逻辑）
+      const ml2 = ['id', 'en', 'vi'].includes(d.lang) ? d.lang : 'zh';
+      src.lang = ml2;
+      src.dst = ['id', 'en', 'zh'].includes(d.dst) ? d.dst : (ml2 === 'id' || ml2 === 'en' ? 'zh' : 'id');
+      console.log(`[lang] ${rkey} ${src.id} → ${ml2} (poll)`);
+      return json({ ok: true });
+    }
     if (src && ['offer', 'answer'].includes(d.type)) console.log(`[relay:poll] ${rkey} ${d.type} ${body.from}→${body.to}`);
     if (src) { src.ts = Date.now(); relay(rkey, body.from, body.to, d); }
     else return json({ ok: false }); // N1（复测 2026-12-07）：成员不存在/已离场时不再假报受理，与 fetch/leave 生命周期一致
@@ -1321,6 +1328,15 @@ wss.on('connection', (ws, req) => {
     if (!ctx) return;
     if (msg.type === 'leave') { leaveRoom(ctx.room, ctx.clientId); ctx = null; return; }
     if (msg.type === 'act') { if (ctx.member) ctx.member.lastAct = Date.now(); return; } // ③ app 级心跳（JS 冻结即停发）
+    if (msg.type === 'lang') { // 12-11 业主：通话中改语言——更新成员 lang/dst（ASR 引擎与翻译方向按 member.lang 逐句取，下一句即生效）
+      if (ctx.member) {
+        const ml2 = ['id', 'en', 'vi'].includes(msg.lang) ? msg.lang : 'zh';
+        ctx.member.lang = ml2;
+        ctx.member.dst = ['id', 'en', 'zh'].includes(msg.dst) ? msg.dst : (ml2 === 'id' || ml2 === 'en' ? 'zh' : 'id');
+        console.log(`[lang] ${ctx.room} ${ctx.clientId} → ${ml2}`);
+      }
+      return;
+    }
     if (msg.type === 'asr') { handleAsr(ctx.room, ctx.member, msg); return; }
     if (['offer', 'answer'].includes(msg.type)) console.log(`[relay] ${ctx.room} ${msg.type} ${ctx.clientId}→${msg.to}`);
     relay(ctx.room, ctx.clientId, msg.to, msg);
