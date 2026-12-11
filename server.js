@@ -157,7 +157,7 @@ function joinRoom(kind, extra, roomName, name, lang, dst, site, fp, rtcPref) {
   }
   for (const id of others) { const om = peers.get(id); if (isReal(om)) memberSend(om, { type: 'peer-joined', id: clientId, name: member.name, nuid: member.nuid }); } // 远端代理由桥的 member-join 路径通知，避免重复
   console.log(`[join:${kind}] ${room} ${clientId} "${member.name}" 当前 ${peers.size} 人`);
-  bridgeSend({ t: 'member-join', room, member: { id: clientId, name: member.name, nuid: member.nuid } }); // 联邦：通知对端
+  bridgeSend({ t: 'member-join', room, member: { id: clientId, name: member.name, nuid: member.nuid, lang: member.lang } }); // 联邦：通知对端（lang 必带：英文站"中文→对方所选"跨机判定依赖代理 lang）
   // 火山：全局 env 开启（RTC_ENGINE=volc）或本成员会话带 ?rtc=volc（测试入口，双方需一致）
   const volcOn = !!(VOLC.appId && VOLC.appKey) && (RTC_ENGINE === 'volc' || rtcPref === 'volc');
   return { room, clientId, member, peers: others.map((id) => ({ id, name: peers.get(id).name, nuid: peers.get(id).nuid })), rtc: volcOn ? { engine: 'volc', room: room.replace(':', '-') } : null };
@@ -292,7 +292,7 @@ function addRemote(room, info) {
   let peers = rooms.get(room);
   if (!peers) { peers = new Map(); rooms.set(room, peers); }
   if (peers.has(info.id)) return false;
-  peers.set(info.id, { id: info.id, name: info.name, lang: 'zh', dst: 'zh', nuid: info.nuid || 0, kind: 'remote', room, ts: Date.now(), dead: false });
+  peers.set(info.id, { id: info.id, name: info.name, lang: ['id', 'en', 'zh', 'vi'].includes(info.lang) ? info.lang : 'zh', dst: 'zh', nuid: info.nuid || 0, kind: 'remote', room, ts: Date.now(), dead: false });
   return true;
 }
 function dropRemote(room, id, notify = true) {
@@ -305,7 +305,7 @@ function dropRemote(room, id, notify = true) {
 function bridgeResync() { // 链路建立后上报本地全部真实成员（两端各自调用，addRemote 幂等；resync 标记决定发起方规则）
   for (const [room, peers] of rooms) {
     for (const m of peers.values())
-      if (isReal(m)) bridgeSend({ t: 'member-join', room, resync: true, member: { id: m.id, name: m.name, nuid: m.nuid } });
+      if (isReal(m)) bridgeSend({ t: 'member-join', room, resync: true, member: { id: m.id, name: m.name, nuid: m.nuid, lang: m.lang } });
     const meta = roomMeta.get(room); // 房主声明也补发（桥建立前已开房的情况，对端据此不再误选房主）
     if (meta && meta.hostId) bridgeSend({ t: 'host-claim', room, hostKey: meta.hostKey, bornAt: meta.bornAt });
   }
@@ -386,12 +386,15 @@ function onBridgeMsg(raw) {
   let m; try { m = JSON.parse(raw); } catch { return; }
   if (m.t === 'member-join') {
     if (addRemote(m.room, m.member)) {
-      console.log(`[bridge+] ${m.room} ${m.member.id} "${m.member.name}"`);
+      console.log(`[bridge+] ${m.room} ${m.member.id} "${m.member.name}" lang=${m.member.lang || '?'}`);
       // 发起方约定：普通加入 → 新来者从自己的 joined 名单里看到代理并主动发起，本地端 init:false 等待；
       // 链路重建的 resync → 双方都是"老成员互相认识"，用 id 字典序定发起方（两侧独立计算结果一致）
       const init = !!m.resync;
       for (const o of rooms.get(m.room).values()) if (isReal(o)) memberSend(o, { type: 'peer-joined', id: m.member.id, name: m.member.name, nuid: m.member.nuid, init: init ? o.id < m.member.id : false });
     }
+  } else if (m.t === 'member-lang') { // 通话中改语言跨机同步（12-11）：只更新远端代理的 lang
+    const ps = rooms.get(m.room); const mm = ps && ps.get(m.id);
+    if (mm && mm.kind === 'remote' && ['id', 'en', 'zh', 'vi'].includes(m.lang)) { mm.lang = m.lang; console.log(`[bridge~] ${m.room} ${m.id} lang→${m.lang}`); }
   } else if (m.t === 'member-leave') {
     dropRemote(m.room, m.id);
   } else if (m.t === 'host-event') { // 房主离开/返回/解散跨机转发：通知对端服务器的本地真实成员（房主在另一台时本机朋友也要收到）
@@ -620,6 +623,7 @@ async function handlePoll(req, res) {
       const ml2 = ['id', 'en', 'vi'].includes(d.lang) ? d.lang : 'zh';
       src.lang = ml2;
       src.dst = ['id', 'en', 'zh'].includes(d.dst) ? d.dst : (ml2 === 'id' || ml2 === 'en' ? 'zh' : 'id');
+      bridgeSend({ t: 'member-lang', room: rkey, id: src.id, lang: ml2 }); // 跨机同步（同 ws 侧）
       console.log(`[lang] ${rkey} ${src.id} → ${ml2} (poll)`);
       return json({ ok: true });
     }
@@ -1064,9 +1068,10 @@ function handleAsr(room, member, msg) {
     const dstOf = (src) => {
       if (member.site === 'en') {
         if (src !== 'zh') return 'zh';
-        // 中文说话人 → 翻给对方选的语言（en/vi）；1对1 场景取房间内另一真实成员
+        // 中文说话人 → 翻给对方选的语言（en/vi）；1对1 场景取房间内另一成员——
+        // 跨机时对方是桥代理（kind:'remote'，12-11 修：代理 lang 此前硬编码 zh 导致永远回退 en），也要认
         const ps = rooms.get(room);
-        if (ps) for (const [, m] of ps) if (m !== member && isReal(m) && (m.lang === 'vi' || m.lang === 'en')) return m.lang;
+        if (ps) for (const [, m] of ps) if (m !== member && (isReal(m) || m.kind === 'remote') && (m.lang === 'vi' || m.lang === 'en')) return m.lang;
         return 'en';
       }
       return member.dst || (src === 'zh' ? 'id' : 'zh');
@@ -1317,6 +1322,7 @@ wss.on('connection', (ws, req) => {
         const ml2 = ['id', 'en', 'vi'].includes(msg.lang) ? msg.lang : 'zh';
         ctx.member.lang = ml2;
         ctx.member.dst = ['id', 'en', 'zh'].includes(msg.dst) ? msg.dst : (ml2 === 'id' || ml2 === 'en' ? 'zh' : 'id');
+        bridgeSend({ t: 'member-lang', room: ctx.room, id: ctx.clientId, lang: ml2 }); // 跨机同步：对端机的代理 lang 也要真，否则英文站"中文→对方所选"用旧语言
         console.log(`[lang] ${ctx.room} ${ctx.clientId} → ${ml2}`);
       }
       return;
