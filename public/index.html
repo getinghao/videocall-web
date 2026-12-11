@@ -1493,7 +1493,14 @@ fitViewport();
 let verCur = null, verPending = false;
 async function checkVer() {
   try {
+    const t0 = performance.now();
     const j = await (await fetch('api/version', { cache: 'no-store' })).json();
+    const ms = Math.round(performance.now() - t0);
+    if (verCur !== null && ms < 15000) { // 时延监控（12-11 业主）：借 60s 版本轮询实测全路径耗时上报（首样含 TLS 冷连接不采）
+      try {
+        fetch('api/log', { method: 'POST', body: JSON.stringify({ msg: 'rtt:' + ms, ua: 'ver', room: ($('#roomInput').value || '').trim().toUpperCase().slice(0, 12), name: myName || '' }) }).catch(() => {});
+      } catch {}
+    }
     if (verCur === null) { verCur = j.v; return; }
     if (j.v !== verCur) {
       verCur = j.v;
