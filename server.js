@@ -232,6 +232,7 @@ setInterval(() => {
         continue;
       }
       m.dead = true;
+      m._pt = Date.now(); // 时延记录：pong 回来即 RTT（见 ws.on('pong')）
       try { m.ws.ping(); } catch { m.dead = false; }
     }
   }
@@ -1225,10 +1226,27 @@ function handleInvite(req, res, u) {
 }
 
 // ---------- 客户端错误上报（远程排障用） ----------
+// ---------- 用户访问时延记录（12-11 业主定：监控每个用户访问时延） ----------
+// 双通道：ev=ws 服务端 ping→pong 实测 RTT（纯网络往返，每成员 ~60s 采样一次）；
+// ev=http 客户端 api/version 请求耗时（含 TLS/全路径，轮询用户与大厅停留者也覆盖，每 60s 上报）。
+// 追加 data/latency.jsonl（>4MB 轮转 .1），汇总看 scripts/lat-report.sh。
+const LAT_FILE = path.join(__dirname, 'data', 'latency.jsonl');
+function latLog(o) {
+  try {
+    o.ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    fs.mkdirSync(path.dirname(LAT_FILE), { recursive: true });
+    try { if (fs.statSync(LAT_FILE).size > 4194304) fs.renameSync(LAT_FILE, LAT_FILE + '.1'); } catch {}
+    fs.appendFile(LAT_FILE, JSON.stringify(o) + '\n', () => {});
+  } catch {}
+}
 async function handleLog(req, res) {
   if (rlHit('log:' + clientIp(req), 120, 60000)) { res.writeHead(429); return res.end(); } // 120 条/分钟/IP（M4：防日志灌入）
   const body = await readBody(req);
-  if (body && body.msg) console.log(`[client:${body.ua || '?'}] ${String(body.msg).slice(0, 300)}`);
+  if (body && body.msg) {
+    const rm = /^rtt:(\d{1,5})$/.exec(String(body.msg)); // 客户端时延上报：只进结构化文件，不刷 journal
+    if (rm) latLog({ ev: 'http', room: String(body.room || '').slice(0, 16), name: String(body.name || '').slice(0, 24), ip: clientIp(req), ms: +rm[1] });
+    else console.log(`[client:${body.ua || '?'}] ${String(body.msg).slice(0, 300)}`);
+  }
   res.writeHead(204); res.end();
 }
 
@@ -1332,7 +1350,15 @@ wss.on('connection', (ws, req) => {
     relay(ctx.room, ctx.clientId, msg.to, msg);
   });
 
-  ws.on('pong', () => { if (ctx && ctx.member) ctx.member.dead = false; });
+  ws.on('pong', () => {
+    const m = ctx && ctx.member; if (!m) return;
+    m.dead = false;
+    if (m._pt) { // 时延记录：每成员 ~60s 采一条（ping 本身 25s 一轮）
+      const rtt = Date.now() - m._pt; m.rtt = rtt;
+      const now = Date.now();
+      if (!m._lr || now - m._lr > 60000) { m._lr = now; latLog({ ev: 'ws', room: ctx.room, name: m.name, fp: m.fp, ip: ws._ip, ms: rtt }); }
+    }
+  });
   ws.on('close', () => { if (ctx) leaveRoom(ctx.room, ctx.clientId); });
   ws.on('error', () => { if (ctx) leaveRoom(ctx.room, ctx.clientId); });
 });
