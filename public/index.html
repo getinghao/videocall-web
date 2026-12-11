@@ -199,7 +199,7 @@ body.incall header{display:none}
 <script>
 const $ = s => document.querySelector(s);
 const grid = $('#grid'), toast = $('#toast');
-// WebRTC P2P 回退已于 2026-12-10 彻底移除（媒体只走第三方 SFU：火山/云信），STUN/TURN/iceConfig/loadTurn/toggleRelay/rescuePeer 全部删除。
+// WebRTC P2P 回退已于 2026-12-10 彻底移除（媒体只走第三方 SFU：火山引擎），STUN/TURN/iceConfig/loadTurn/toggleRelay/rescuePeer 全部删除。
 
 // ---------- 多语言 ----------
 const I18N = {
@@ -1039,7 +1039,7 @@ async function handleSignal(msg) {
 function addPeer(id, name, nuid) {
   clearTimeout(peerGoneTimer); // 有对端在/回来了，取消"回大厅"倒计时
   if (peers.has(id)) return peers.get(id);
-  // 媒体只走第三方 SFU（火山/云信），无 P2P：画面由 stream-subscribed 事件填充
+  // 媒体只走第三方 SFU（火山引擎），无 P2P：画面由 stream-subscribed 事件填充
   const p = { id, name, cell: makeCell(id, name, false), nuid: nuid || 0 };
   peers.set(id, p);
   if (nuid) nuidMap.set(String(nuid), id);
