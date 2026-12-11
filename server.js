@@ -10,7 +10,7 @@ const { WebSocketServer } = WebSocket;
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const PASSWORD = process.env.VC_PASSWORD || ''; // 空 = 不启用密码（本地开发）
-// 单房间密码覆盖（房间号按 trim+大写 规则匹配）：可为特定房间设置独立密码；未列出的房间用全局 VC_PASSWORD
+// 单房间密码覆盖（房间号按 trim+大写 规则匹配）：123 已泄漏 → 专用密码；其余房间仍用全局 VC_PASSWORD
 // 例：VC_ROOM_PASS='{"ROOM-A":"pass-a","ROOM-B":"pass-b"}'
 const ROOM_PASS = (() => { try { return JSON.parse(process.env.VC_ROOM_PASS || '{}'); } catch { return {}; } })();
 const MAX_ONLINE = parseInt(process.env.VC_MAX_ONLINE || '6', 10); // 自用服务全线上限（两台各自统计本地+桥接代理）
@@ -501,7 +501,7 @@ function capIssue(req, res) {
   const ip = clientIp(req);
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
-  if (rlHit('capissue:' + ip, 5, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); }
+  if (rlHit('capissue:' + ip, 10, 60000)) { res.writeHead(429); return res.end('{"error":"wait"}'); }
   const id = crypto.randomBytes(8).toString('hex');
   const x = 90 + Math.floor(Math.random() * 181); // 缺口中心 x ∈ [90,270]（画布宽 320、拼图 40）
   const y = 30 + Math.floor(Math.random() * 81);  // 缺口中心 y ∈ [30,110]（画布高 140）
@@ -522,11 +522,13 @@ async function capSolve(req, res) {
   const body = await readBody(req);
   const c = body && capChallenges.get(String(body.id));
   if (!c || c.ip !== ip) return res.end('{"ok":false,"error":"again"}');
-  capChallenges.delete(String(body.id)); // 一次性消费
   const dur = Date.now() - c.t0;
   const tr = body.track || {};
-  const okPos = Math.abs(Number(body.x) - (c.x - 20)) <= 8;
-  if (!okPos || dur < 600 || (tr.pts | 0) < 6) return res.end('{"ok":false,"error":"bad"}');
+  // 新式（滑到底）：p≥0.95 即到位；旧式（拼图对位，兼容未刷新页面）：x 对缺口 ±8px。
+  // 仅成功才消费题目——失败可同题重试，杜绝旧版"失败→重新出题→429 限流"死循环。
+  const okPos = (body.p !== undefined) ? Number(body.p) >= 0.95 : Math.abs(Number(body.x) - (c.x - 20)) <= 8;
+  if (!okPos || dur < 300 || (tr.pts | 0) < 6) return res.end('{"ok":false,"error":"bad"}');
+  capChallenges.delete(String(body.id)); // 一次性消费（成功才删）
   const exp = Date.now() + 1800000;
   const sig = crypto.createHmac('sha256', CAP_SECRET).update(ip + '.' + exp).digest('hex').slice(0, 16);
   ipBan.delete(ip); badpassCnt.delete(ip); // 过码=立即解封+清计数
