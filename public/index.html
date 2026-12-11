@@ -211,7 +211,7 @@ const I18N = {
     lobbyTitle: '开始视频通话', lobbySub: '输入房间号，把邀请链接发给对方即可连接',
     nameLabel: '昵称', namePh: '你的昵称', roomLabel: '房间号', roomPh: '例如 MEET-123',
     passLabel: '访问密码', passPh: '请输入访问密码', badPass: '密码错误',
-    capTitle: '安全验证', capHint: '按住滑块，拖动拼图对准背景缺口后松开', capCancel: '取消', capFail: '没对准，已换新题，再试一次',
+    capTitle: '安全验证', capHint: '向右拖动滑块，滑到最底完成验证', capCancel: '取消', capFail: '验证失败，请再试一次',
     connectedPoll: '已连接（兼容模式）', connFail: '无法连接服务器', fullMsg: '当前在线人数已满（私人服务），请稍后再试',
     camLabel: '摄像头', micLabel: '麦克风',
     qualityLabel: '画质', qSmooth: '流畅（省流量）', qStd: '标准 720P', qHd: '高清 1080P',
@@ -238,7 +238,7 @@ const I18N = {
     lobbyTitle: 'Mulai Panggilan Video', lobbySub: 'Masukkan nomor ruang, kirim tautan undangan ke lawan bicara untuk terhubung',
     nameLabel: 'Nama', namePh: 'Nama kamu', roomLabel: 'Nomor Ruang', roomPh: 'Misalnya MEET-123',
     passLabel: 'Kata Sandi', passPh: 'Masukkan kata sandi', badPass: 'Kata sandi salah',
-    capTitle: 'Verifikasi keamanan', capHint: 'Seret potongan puzzle agar pas dengan celah latar, lalu lepas', capCancel: 'Batal', capFail: 'Belum pas — tantangan baru, coba lagi',
+    capTitle: 'Verifikasi keamanan', capHint: 'Geser slider ke ujung kanan untuk menyelesaikan verifikasi', capCancel: 'Batal', capFail: 'Verifikasi gagal — coba lagi',
     connectedPoll: 'Terhubung (mode kompatibel)', connFail: 'Tidak dapat terhubung ke server', fullMsg: 'Layanan sedang penuh (penggunaan pribadi), coba lagi nanti',
     camLabel: 'Kamera', micLabel: 'Mikrofon',
     qualityLabel: 'Kualitas', qSmooth: 'Lancar (hemat kuota)', qStd: 'Standar 720P', qHd: 'HD 1080P',
@@ -265,7 +265,7 @@ const I18N = {
     lobbyTitle: 'Start a Video Call', lobbySub: 'Enter a room number and send the invite link to the other person',
     nameLabel: 'Nickname', namePh: 'Your nickname', roomLabel: 'Room Number', roomPh: 'e.g. MEET-123',
     passLabel: 'Passcode', passPh: 'Enter passcode', badPass: 'Wrong passcode',
-    capTitle: 'Security check', capHint: 'Drag the puzzle piece to align with the gap, then release', capCancel: 'Cancel', capFail: 'Not aligned — new challenge, try again',
+    capTitle: 'Security check', capHint: 'Slide the handle to the far right to verify', capCancel: 'Cancel', capFail: 'Verification failed — try again',
     connectedPoll: 'Connected (compat mode)', connFail: 'Cannot reach server', fullMsg: 'Service is at capacity (private use), try again later',
     camLabel: 'Camera', micLabel: 'Microphone',
     qualityLabel: 'Quality', qSmooth: 'Smooth (saves data)', qStd: 'Standard 720P', qHd: 'HD 1080P',
@@ -292,7 +292,7 @@ const I18N = {
     lobbyTitle: 'Bắt đầu gọi video', lobbySub: 'Nhập số phòng rồi gửi link mời cho người kia là kết nối',
     nameLabel: 'Biệt danh', namePh: 'Biệt danh của bạn', roomLabel: 'Số phòng', roomPh: 'VD: MEET-123',
     passLabel: 'Mật khẩu', passPh: 'Nhập mật khẩu', badPass: 'Sai mật khẩu',
-    capTitle: 'Xác minh an toàn', capHint: 'Kéo mảnh ghép khớp với lỗ hổng rồi thả ra', capCancel: 'Hủy', capFail: 'Chưa khớp — câu mới, thử lại',
+    capTitle: 'Xác minh an toàn', capHint: 'Kéo thanh trượt sang hết bên phải để xác minh', capCancel: 'Hủy', capFail: 'Xác minh thất bại — thử lại',
     connectedPoll: 'Đã kết nối (tương thích)', connFail: 'Không kết nối được máy chủ', fullMsg: 'Dịch vụ đã đủ người (dùng riêng), vui lòng thử lại sau',
     camLabel: 'Camera', micLabel: 'Micro',
     qualityLabel: 'Chất lượng', qSmooth: 'Mượt (tiết kiệm data)', qStd: 'Tiêu chuẩn 720P', qHd: 'HD 1080P',
@@ -699,53 +699,44 @@ let mediaReady = null;
 let capToken = ''; // 过码令牌（HMAC 绑 IP、30 分钟），随 join 的 ctk 字段上送；sessionStorage 让同标签页刷新/轮询重试仍带着
 try { capToken = sessionStorage.getItem('vc-ctk') || ''; } catch {}
 function runCaptcha() {
+  // 滑块验证三修（12-11，真机 iPhone CriOS 仍滑不动后推倒重做）：
+  // 拼图对位式彻底废弃——40px 小块触点太小、SVG 子元素 touch-action 在 WebKit 不可靠、
+  // 失败即消费题目还引发出题限流 429 风暴。改为行业通用"滑到底"式：整条 48px 高轨道任意位置
+  // 可按下横拖、滑到最右松手才提交；失败不消耗题目（服务端仅成功时消费）；全链路埋点上报。
   return new Promise((resolve, reject) => {
     const ov = document.createElement('div');
     ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:10000;display:flex;align-items:center;justify-content:center';
     ov.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px 16px;width:min(360px,92vw);color:#222;text-align:center;box-shadow:0 8px 40px rgba(0,0,0,.4)">' +
-      '<div style="font-weight:700;font-size:16px;margin-bottom:12px">' + esc(t('capTitle')) + '</div>' +
-      '<div class="capStage" style="position:relative;width:320px;max-width:100%;height:140px;margin:0 auto;border-radius:8px;overflow:hidden;user-select:none;touch-action:none;background:#ddd">' +
-      '<div class="capBg" style="position:absolute;inset:0"></div>' +
-      '<div class="capPiece" style="position:absolute;left:0;top:0;width:40px;height:40px;cursor:grab;filter:drop-shadow(0 2px 5px rgba(0,0,0,.55))"></div></div>' +
-      '<div style="font-size:12px;color:#888;margin-top:10px">' + esc(t('capHint')) + '</div>' +
-      '<div style="margin-top:12px"><button class="capClose" style="background:none;border:1px solid #bbb;border-radius:8px;padding:6px 18px;color:#666;font-size:14px">' + esc(t('capCancel')) + '</button></div></div>';
+      '<div style="font-weight:700;font-size:16px;margin-bottom:14px">' + esc(t('capTitle')) + '</div>' +
+      '<div class="capTrack" style="position:relative;height:48px;border-radius:24px;background:#eef1f6;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:none">' +
+      '<div class="capFill" style="position:absolute;left:0;top:0;bottom:0;width:0;background:linear-gradient(90deg,#7aa5ff,#4a7cff)"></div>' +
+      '<div class="capTip" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:13px;color:#8a93a6;pointer-events:none;transition:opacity .2s">' + esc(t('capHint')) + '</div>' +
+      '<div class="capHandle" style="position:absolute;left:0;top:0;width:48px;height:48px;border-radius:24px;background:#4a7cff;color:#fff;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;cursor:grab;box-shadow:0 2px 8px rgba(30,60,150,.4);touch-action:none;-webkit-touch-callout:none">»</div></div>' +
+      '<div style="margin-top:14px"><button class="capClose" style="background:none;border:1px solid #bbb;border-radius:8px;padding:6px 18px;color:#666;font-size:14px">' + esc(t('capCancel')) + '</button></div></div>';
     document.body.appendChild(ov);
-    const bgEl = ov.querySelector('.capBg'), pieceEl = ov.querySelector('.capPiece'), stageEl = ov.querySelector('.capStage');
+    const trackEl = ov.querySelector('.capTrack'), fillEl = ov.querySelector('.capFill'), handleEl = ov.querySelector('.capHandle'), tipEl = ov.querySelector('.capTip');
     let ch = null, dead = false;
-    const load = () => fetch('api/captcha', { cache: 'no-store' }).then((r) => r.json()).then((j) => {
-      if (dead || !j || !j.id) return;
-      ch = j;
-      bgEl.innerHTML = j.bg; pieceEl.innerHTML = j.piece;
-      pieceEl.style.top = (j.y - 20) + 'px'; pieceEl.style.left = '0px';
-    }).catch(() => {});
-    load();
-    // 拖拽实现（12-10 二修，iOS 真机"滑不动"）：不依赖 setPointerCapture（WebKit 上捕获易丢），
-    // move/up 全挂 window——手指滑出 40px 小块也不丢事件；piece 自身 touch-action:none 防页面滚动抢手势；
-    // 拼图块加脉冲光圈提示"这块能拖"。
-    pieceEl.style.touchAction = 'none';
-    pieceEl.style.webkitUserSelect = 'none'; pieceEl.style.webkitTouchCallout = 'none';
-    const st = document.createElement('style'); st.textContent = '@keyframes capPulse{0%,100%{box-shadow:0 0 0 0 rgba(255,255,255,.95)}50%{box-shadow:0 0 0 9px rgba(255,255,255,0)}}'; ov.appendChild(st);
-    pieceEl.style.animation = 'capPulse 1.4s infinite';
-    let dragging = false, sx = 0, x = 0, pts = 0, t0 = 0;
-    // 双通道拖拽（12-11 修"真机 iPhone 滑不动、桌面模拟正常"）：
-    // WebKit 真机对 SVG 子元素的 touch-action:none 不可靠，手指滑动被判成页面滚动 → pointercancel 掐断 pointer 流。
-    // 触屏一律走 touch 事件 + preventDefault（iOS 唯一可靠防滚动手段）；鼠标走 pointer 事件。
-    // Android Chrome 两种事件都会来：pointerdown 里按 pointerType==='touch' 跳过，交给 touchstart，不重复。
-    const startDrag = (cx) => {
-      dragging = true; pts = 0; t0 = Date.now(); sx = cx - x;
-      pieceEl.style.cursor = 'grabbing'; pieceEl.style.animation = 'none';
+    fetch('api/captcha', { cache: 'no-store' }).then((r) => r.json()).then((j) => { if (!dead && j && j.id) ch = j; }).catch(() => {});
+    let dragging = false, touchMode = false, sx = 0, x = 0, pts = 0, t0 = 0, movedLogged = false;
+    const maxW = () => Math.max(40, (trackEl.clientWidth || 320) - 48);
+    const startDrag = (cx, isTouch) => {
+      dragging = true; touchMode = isTouch; pts = 0; t0 = Date.now(); sx = cx - x; movedLogged = false;
+      handleEl.style.cursor = 'grabbing'; tipEl.style.opacity = '0';
     };
     const doMove = (cx) => {
       if (!dragging) return;
-      const max = (stageEl.clientWidth || 320) - 40;
-      x = Math.max(0, Math.min(max, cx - sx)); pts++;
-      pieceEl.style.left = x + 'px';
+      x = Math.max(0, Math.min(maxW(), cx - sx)); pts++;
+      if (!movedLogged && pts === 1) { movedLogged = true; reportError('cap-slide first-move ' + (touchMode ? 'touch' : 'ptr')); }
+      handleEl.style.left = x + 'px'; fillEl.style.width = (x + 48) + 'px';
     };
+    const springBack = () => { x = 0; handleEl.style.left = '0px'; fillEl.style.width = '0px'; tipEl.style.opacity = ''; };
     const onUp = () => {
       if (!dragging) return;
-      dragging = false; pieceEl.style.cursor = 'grab';
-      if (!ch) return;
-      fetch('api/captcha', { method: 'POST', body: JSON.stringify({ id: ch.id, x: Math.round(x), track: { pts, dur: Date.now() - t0 } }) })
+      dragging = false; handleEl.style.cursor = 'grab';
+      const max = maxW(), dur = Date.now() - t0;
+      reportError('cap-slide up p=' + (x / max).toFixed(2) + ' pts=' + pts + ' dur=' + dur);
+      if (x < max - 6 || !ch) { springBack(); return; } // 没滑到底：不发请求、不消耗题目
+      fetch('api/captcha', { method: 'POST', body: JSON.stringify({ id: ch.id, p: 1, track: { pts, dur } }) })
         .then((r) => r.json())
         .then((j) => {
           if (dead) return;
@@ -753,18 +744,20 @@ function runCaptcha() {
             dead = true; off(); ov.remove();
             capToken = j.token; try { sessionStorage.setItem('vc-ctk', j.token); } catch {}
             resolve(j.token);
-          } else { toastMsg(t('capFail'), true); x = 0; pieceEl.style.left = '0px'; load(); }
+          } else { toastMsg(t('capFail'), true); springBack(); }
         })
-        .catch(() => { if (!dead) { toastMsg(t('capFail'), true); load(); } });
+        .catch(() => { if (!dead) { toastMsg(t('capFail'), true); springBack(); } });
     };
-    const onPtrMove = (e) => { doMove(e.clientX); if (dragging && e.cancelable) e.preventDefault(); };
-    const onTouchMove = (e) => { if (!dragging) return; doMove(e.touches[0].clientX); if (e.cancelable) e.preventDefault(); };
+    const onPtrMove = (e) => { if (touchMode) return; doMove(e.clientX); if (dragging && e.cancelable) e.preventDefault(); };
+    const onTouchMove = (e) => { if (!dragging || !touchMode) return; doMove(e.touches[0].clientX); if (e.cancelable) e.preventDefault(); };
     const off = () => {
       window.removeEventListener('pointermove', onPtrMove); window.removeEventListener('pointerup', onUp);
       window.removeEventListener('touchmove', onTouchMove); window.removeEventListener('touchend', onUp); window.removeEventListener('touchcancel', onUp);
     };
-    pieceEl.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') return; startDrag(e.clientX); });
-    pieceEl.addEventListener('touchstart', (e) => { startDrag(e.changedTouches[0].clientX); if (e.cancelable) e.preventDefault(); }, { passive: false });
+    // 触屏不在 touchstart 里 preventDefault（部分 WebKit 会因此不再派发 touchmove）；
+    // 防滚动靠轨道/滑块的 touch-action:none + touchmove 上的 preventDefault 双保险。
+    trackEl.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') return; startDrag(e.clientX, false); });
+    trackEl.addEventListener('touchstart', (e) => { startDrag(e.changedTouches[0].clientX, true); }, { passive: true });
     window.addEventListener('pointermove', onPtrMove, { passive: false });
     window.addEventListener('pointerup', onUp);
     window.addEventListener('touchmove', onTouchMove, { passive: false });
