@@ -1380,7 +1380,12 @@ const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] === '/api/volc/token') { handleVolcToken(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/invite') { handleInvite(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/captcha') { if (req.method === 'POST') capSolve(req, res); else capIssue(req, res); return; } // 滑块验证码：GET 出题 / POST 验码
-  if (req.url.split('?')[0] === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(ADMIN_HTML); }
+  if (req.url.split('?')[0] === '/admin') { // 壳页同样门禁（12-12 业主定）：无正确 key 一律 404，目录不暴露
+    const au = new URL(req.url, 'http://x');
+    if (rlHit('admin:' + clientIp(req), 120, 60000)) { res.writeHead(429); return res.end(); }
+    if (!adminAuth(req, au)) { res.writeHead(404); return res.end('Not Found'); }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(ADMIN_HTML);
+  }
   if (req.url.split('?')[0].startsWith('/api/admin/')) { handleAdminApi(req, res); return; }
   if (req.url.split('?')[0] === '/api/version') { // 前端轮询：index.html 的 mtime，部署后旧页面自动刷新
     let v = 0; try { v = fs.statSync(path.join(ROOT, 'index.html')).mtimeMs; } catch {}
