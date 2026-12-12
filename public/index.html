@@ -1425,11 +1425,13 @@ async function copyInvite() {
 // 不支持则直开 wa.me（装了 App 跳 App 选人，没装落网页版）。分享面板被用户取消（AbortError）不再兜底。
 async function shareInvite() {
   const url = await buildInviteUrl();
-  const msg = t('shareWaMsg') + ' ' + url;
+  const tip = t('shareWaMsg');
   if (navigator.share) {
-    try { await navigator.share({ text: msg, url }); return; }
+    // text 里不能再拼 url（12-12 修业主报"链接发了两遍"）：分享面板自动把 url 附在 text 后，两者都带=重复
+    try { await navigator.share({ text: tip, url }); return; }
     catch (e) { if (e && e.name === 'AbortError') return; }
   }
+  const msg = tip + ' ' + url; // wa.me/剪贴板兜底无 url 字段，文本内联链接
   const w = window.open('https://wa.me/?text=' + encodeURIComponent(msg), '_blank');
   if (!w) { // 弹窗被拦截：退回复制链接
     try { await navigator.clipboard.writeText(msg); toastMsg(t('copied')); } catch { prompt(t('copyPrompt'), msg); }
