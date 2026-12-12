@@ -1240,8 +1240,23 @@ function latLog(o) {
     fs.appendFile(LAT_FILE, JSON.stringify(o) + '\n', () => {});
   } catch {}
 }
+// api/log 写入门禁（12-12 审计：此前任意匿名 POST 即可写 journal/污染时延库，仅限流无鉴权）：
+// 需要 vclog 凭证 cookie——由 api/version 顺带签发（HMAC 自签 12h，HttpOnly，页面每 60s 轮询自动续）。
+// 浏览器 fetch 同源自动携带无感知；curl 脚本不带 cookie → 静默丢弃（回 204 不给探测信号）。
+function logToken() {
+  const exp = Date.now() + 43200000;
+  return exp + '.' + crypto.createHmac('sha256', CAP_SECRET).update('vclog.' + exp).digest('hex').slice(0, 24);
+}
+function logTokenOk(v) {
+  const p = String(v || '').split('.');
+  if (p.length !== 2 || !(Date.now() < +p[0])) return false;
+  const sig = crypto.createHmac('sha256', CAP_SECRET).update('vclog.' + p[0]).digest('hex').slice(0, 24);
+  return safeEq(sig, p[1]);
+}
 async function handleLog(req, res) {
-  if (rlHit('log:' + clientIp(req), 120, 60000)) { res.writeHead(429); return res.end(); } // 120 条/分钟/IP（M4：防日志灌入）
+  if (rlHit('log:' + clientIp(req), 40, 60000)) { res.writeHead(429); return res.end(); } // 12-12 收紧：120→40/分钟/IP（rtt 1/分+错误突发足够）
+  const ck = /(?:^|;\s*)vclog=([^;]+)/.exec(req.headers.cookie || '');
+  if (!logTokenOk(ck && ck[1])) { res.writeHead(204); return res.end(); } // 无有效凭证：静默丢弃
   const body = await readBody(req);
   if (body && body.msg) {
     const rm = /^rtt:(\d{1,5})$/.exec(String(body.msg)); // 客户端时延上报：只进结构化文件，不刷 journal
@@ -1389,7 +1404,7 @@ const server = http.createServer((req, res) => {
   if (req.url.split('?')[0].startsWith('/api/admin/')) { handleAdminApi(req, res); return; }
   if (req.url.split('?')[0] === '/api/version') { // 前端轮询：index.html 的 mtime，部署后旧页面自动刷新
     let v = 0; try { v = fs.statSync(path.join(ROOT, 'index.html')).mtimeMs; } catch {}
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': 'vclog=' + logToken() + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200' }); // 顺带续 api/log 写入凭证（12-12 门禁）
     return res.end(JSON.stringify({ v: Math.round(v) }));
   }
   let p = decodeURIComponent(req.url.split('?')[0]);
