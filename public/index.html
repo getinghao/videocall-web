@@ -554,10 +554,15 @@ function esc(s) {
 }
 
 // 客户端错误上报（远程定位手机端问题）
+// A1 脱敏（12-12 审计）：上报前把 token/invite/ctk/stk/ntk/vclog/pass 类键的值打码——
+// 此前 invite-mint-fail 会把免密令牌原文带进 journal，而 admin 面板有日志视图=长期存档凭据。
+function redactSecrets(s) {
+  return String(s).replace(/((?:token|invite|ctk|stk|ntk|vclog|password|passwd|pass)["'\s]*[:=]\s*["']?)[^\s"',}\]]{6,}/gi, '$1***');
+}
 function reportError(msg) {
   try {
     const ua = /iPhone|iPad/.test(navigator.userAgent) ? 'iOS' : /Android/.test(navigator.userAgent) ? 'Android' : 'Web';
-    fetch('api/log', { method: 'POST', body: JSON.stringify({ msg: String(msg), ua: ua + (selfId ? '/' + selfId : '') }) }).catch(() => {});
+    fetch('api/log', { method: 'POST', body: JSON.stringify({ msg: redactSecrets(String(msg)), ua: ua + (selfId ? '/' + selfId : '') }) }).catch(() => {});
   } catch {}
 }
 window.addEventListener('error', e => reportError('onerror: ' + e.message + ' @' + (e.lineno || '?')));
