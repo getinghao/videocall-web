@@ -1240,6 +1240,16 @@ function latLog(o) {
     fs.appendFile(LAT_FILE, JSON.stringify(o) + '\n', () => {});
   } catch {}
 }
+// A4（12-12 审计）：latency.jsonl 含 昵称+房间+IP，按 30 天滚动删除（启动 + 每 24h），不再只靠 4MB 轮转
+function latPrune() {
+  try {
+    const cut = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 19).replace('T', ' ');
+    const keep = fs.readFileSync(LAT_FILE, 'utf8').split('\n').filter((l) => { try { return JSON.parse(l).ts >= cut; } catch { return false; } });
+    const now = fs.readFileSync(LAT_FILE, 'utf8').split('\n').filter(Boolean).length;
+    if (keep.length !== now) fs.writeFileSync(LAT_FILE, keep.join('\n') + (keep.length ? '\n' : ''));
+  } catch {}
+}
+latPrune(); setInterval(latPrune, 86400000).unref();
 // api/log 写入门禁（12-12 审计：此前任意匿名 POST 即可写 journal/污染时延库，仅限流无鉴权）：
 // 需要 vclog 凭证 cookie——由 api/version 顺带签发（HMAC 自签 12h，HttpOnly，页面每 60s 轮询自动续）。
 // 浏览器 fetch 同源自动携带无感知；curl 脚本不带 cookie → 静默丢弃（回 204 不给探测信号）。
@@ -1258,10 +1268,12 @@ async function handleLog(req, res) {
   const ck = /(?:^|;\s*)vclog=([^;]+)/.exec(req.headers.cookie || '');
   if (!logTokenOk(ck && ck[1])) { res.writeHead(204); return res.end(); } // 无有效凭证：静默丢弃
   const body = await readBody(req);
+  // A1 兜底（12-12 审计）：即使旧版前端/新代码漏脱敏，凭据类键值也不许进 journal
+  const redact = (s) => String(s).replace(/((?:token|invite|ctk|stk|ntk|vclog|password|passwd|pass)["'\s]*[:=]\s*["']?)[^\s"',}\]]{6,}/gi, '$1***');
   if (body && body.msg) {
     const rm = /^rtt:(\d{1,5})$/.exec(String(body.msg)); // 客户端时延上报：只进结构化文件，不刷 journal
     if (rm) latLog({ ev: 'http', room: String(body.room || '').slice(0, 16), name: String(body.name || '').slice(0, 24), ip: clientIp(req), ms: +rm[1] });
-    else console.log(`[client:${body.ua || '?'}] ${String(body.msg).slice(0, 300)}`);
+    else console.log(`[client:${body.ua || '?'}] ${redact(body.msg).slice(0, 300)}`);
   }
   res.writeHead(204); res.end();
 }
@@ -1290,7 +1302,8 @@ const ADMIN_HTML = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><
 'var K=sessionStorage.getItem("vc-admin-key")||new URLSearchParams(location.search).get("key")||"";' +
 'function saveKey(){K=document.getElementById("key").value.trim();sessionStorage.setItem("vc-admin-key",K);loadAll()}' +
 'document.getElementById("key").value=K;' +
-'function g(p){return fetch("api/admin/"+p+(p.indexOf("?")<0?"?":"&")+"key="+encodeURIComponent(K),{cache:"no-store"}).then(function(r){if(r.status===404)throw new Error("密钥错误或功能未开启");if(r.status===429)throw new Error("请求过频");return r.json()})}' +
+'if(K&&location.search)history.replaceState(null,"",location.pathname);' + // A3：密钥用完即从地址栏/浏览器历史抹掉（API 走 x-admin-key 头）
+'function g(p){return fetch("api/admin/"+p,{cache:"no-store",headers:{"x-admin-key":K}}).then(function(r){if(r.status===404)throw new Error("密钥错误或功能未开启");if(r.status===429)throw new Error("请求过频");return r.json()})}' +
 'function esc(s){var d=document.createElement("div");d.textContent=s;return d.innerHTML}' +
 'function fmtU(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+"天":"")+(h||d?h+"时":"")+m+"分"}' +
 'function card(t,v,c){return "<div class=card><b class="+(c||"")+">"+v+"</b><span>"+t+"</span></div>"}' +
