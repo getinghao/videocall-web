@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const https = require('https');
 const WebSocket = require('ws');
 const { WebSocketServer } = WebSocket;
+const { execFile } = require('child_process');
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -1250,6 +1251,125 @@ async function handleLog(req, res) {
   res.writeHead(204); res.end();
 }
 
+// ---------- 管理监控页（12-12 业主定：日志+监控页面） ----------
+// /admin 壳页无需密钥（不含数据）；数据接口 api/admin/* 全部校验 VC_ADMIN_KEY（query key= 或 x-admin-key 头），
+// 未配置密钥=全部 404（等同功能关闭）。日志读取走 journalctl（sudo -n 失败退直读），execFile 定参无 shell 注入面。
+const ADMIN_KEY = process.env.VC_ADMIN_KEY || '';
+const ADMIN_HTML = '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>视频通话 · 监控</title><style>' +
+'*{box-sizing:border-box;margin:0}body{background:#0d1117;color:#c9d1d9;font:14px/1.6 -apple-system,"Segoe UI",Roboto,"Microsoft YaHei",sans-serif;padding:14px;max-width:1100px;margin:auto}' +
+'h1{font-size:17px;color:#e6edf3;display:flex;align-items:center;gap:8px;flex-wrap:wrap}h2{font-size:13px;color:#8b949e;margin:18px 0 8px;text-transform:uppercase;letter-spacing:.5px}' +
+'.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-top:12px}.card{background:#161b22;border:1px solid #21262d;border-radius:10px;padding:10px 12px}.card b{display:block;font-size:20px;color:#e6edf3}.card span{font-size:11px;color:#8b949e}' +
+'.ok{color:#3fb950}.bad{color:#f85149}.warn{color:#d29922}table{width:100%;border-collapse:collapse;background:#161b22;border:1px solid #21262d;border-radius:10px;overflow:hidden;font-size:13px}th,td{padding:7px 10px;text-align:left;border-bottom:1px solid #21262d}th{color:#8b949e;font-weight:500;font-size:11px}tr:last-child td{border-bottom:0}' +
+'input,select,button{background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;padding:6px 10px;font:inherit}button{cursor:pointer}button:hover{border-color:#8b949e}' +
+'.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}pre{background:#161b22;border:1px solid #21262d;border-radius:10px;padding:10px;font:11px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:420px;overflow:auto}' +
+'canvas{background:#161b22;border:1px solid #21262d;border-radius:10px;width:100%;height:160px}.lg{font-size:11px;color:#8b949e}.lg i{display:inline-block;width:10px;height:3px;vertical-align:middle;margin:0 4px 0 10px}' +
+'a{color:#58a6ff}</style></head><body>' +
+'<h1>📡 视频通话监控 <span id="srv" class="lg"></span><span style="flex:1"></span><a id="peer" href="#" target="_blank" class="lg">对端机 ↗</a> <a href="../" target="_blank" class="lg">打开站点 ↗</a></h1>' +
+'<div class="bar"><input id="key" type="password" placeholder="管理密钥" style="width:180px" autocomplete="off"><button onclick="saveKey()">连接</button><label class="lg"><input type="checkbox" id="auto" checked> 自动刷新15s</label><span id="st" class="lg"></span></div>' +
+'<div class="cards" id="cards"></div>' +
+'<h2>访问时延（今日）</h2><div class="bar"><select id="day"></select><button onclick="loadLat()">刷新</button><span class="lg"><i style="background:#3fb950"></i>ws 网络RTT<i style="background:#58a6ff"></i>http 全路径</span></div>' +
+'<canvas id="chart" width="1060" height="320"></canvas><div style="overflow-x:auto"><table id="ltab"></table></div>' +
+'<h2>服务端日志</h2><div class="bar"><input id="grep" placeholder="过滤关键字…" style="width:220px"><select id="n"><option>100</option><option selected>200</option><option>500</option></select><button onclick="loadLogs()">拉取</button><label class="lg"><input type="checkbox" id="errOnly"> 只看客户端错误</label></div><pre id="logs">—</pre>' +
+'<h2>客户端错误上报</h2><button onclick="loadErr()">拉取最近</button> <span id="errn" class="lg"></span><pre id="errs">—</pre>' +
+'<script>' +
+'var K=sessionStorage.getItem("vc-admin-key")||new URLSearchParams(location.search).get("key")||"";' +
+'function saveKey(){K=document.getElementById("key").value.trim();sessionStorage.setItem("vc-admin-key",K);loadAll()}' +
+'document.getElementById("key").value=K;' +
+'function g(p){return fetch("api/admin/"+p+(p.indexOf("?")<0?"?":"&")+"key="+encodeURIComponent(K),{cache:"no-store"}).then(function(r){if(r.status===404)throw new Error("密钥错误或功能未开启");if(r.status===429)throw new Error("请求过频");return r.json()})}' +
+'function esc(s){var d=document.createElement("div");d.textContent=s;return d.innerHTML}' +
+'function fmtU(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+"天":"")+(h||d?h+"时":"")+m+"分"}' +
+'function card(t,v,c){return "<div class=card><b class="+(c||"")+">"+v+"</b><span>"+t+"</span></div>"}' +
+'function loadSum(){return g("summary").then(function(j){' +
+'document.getElementById("srv").textContent="机="+j.server+" · 内存"+j.mem+"MB · 运行"+fmtU(j.uptime)+" · 前端版本"+new Date(j.idxM).toLocaleString();' +
+'document.getElementById("cards").innerHTML=card("在线成员",j.online,"ok")+card("房间数",j.rooms)+card("联邦桥",j.bridgeUp?"在线":"断开",j.bridgeUp?"ok":"bad")+card("拉黑 IP",j.bans,j.bans?"warn":"")+card("错计数 IP",j.badpassIps)+card("过码计数 IP",j.capPassIps)+card("媒体引擎",j.engine)+card("进程内存",j.mem+"MB");' +
+'document.getElementById("st").textContent="更新 "+new Date().toLocaleTimeString();' +
+'var peer=location.host.indexOf("www.")===0?location.host.slice(4):"www."+location.host;document.getElementById("peer").href="https://"+peer+"/video/admin?key="+encodeURIComponent(K);' +
+'}).catch(function(e){err("summary",e)})}' +
+'function loadLat(){return g("latency?date="+(document.getElementById("day").value||today())).then(function(j){' +
+'var sel=document.getElementById("day");if(!sel.options.length){for(var i=0;i<7;i++){var d=new Date(Date.now()-i*864e5).toISOString().slice(0,10);var o=document.createElement("option");o.value=o.text=d;sel.appendChild(o)}sel.value=j.day}' +
+'var t="<tr><th>用户</th><th>房间</th><th>IP</th><th>ws样本</th><th>ws均</th><th>ws最大</th><th>http样本</th><th>http均</th><th>http最大</th><th>最后活动</th></tr>";' +
+'j.users.forEach(function(u){t+="<tr><td>"+esc(u.name)+"</td><td>"+esc(u.room)+"</td><td>"+esc(u.ip)+"</td><td>"+u.ws.n+"</td><td>"+(u.ws.n?Math.round(u.ws.sum/u.ws.n)+"ms":"-")+"</td><td>"+(u.ws.max||"-")+"</td><td>"+u.http.n+"</td><td>"+(u.http.n?Math.round(u.http.sum/u.http.n)+"ms":"-")+"</td><td>"+(u.http.max||"-")+"</td><td class=lg>"+esc(u.last.slice(11))+"</td></tr>"});' +
+'if(j.users.length<2)t+="<tr><td colspan=10 class=lg>今日暂无记录（有人进房 1 分钟后出现）</td></tr>";' +
+'document.getElementById("ltab").innerHTML=t;draw(j.samples)})}' +
+'function today(){return new Date().toISOString().slice(0,10)}' +
+'function draw(S){var c=document.getElementById("chart"),x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);if(!S.length)return;' +
+'var t0=Date.parse(S[0].ts.replace(" ","T")+"Z"),t1=Date.parse(S[S.length-1].ts.replace(" ","T")+"Z"),mx=Math.max(100,...S.map(function(s){return s.ms}));' +
+'x.strokeStyle="#30363d";x.lineWidth=1;for(var i=1;i<4;i++){x.beginPath();x.moveTo(0,c.height*i/4);x.lineTo(c.width,c.height*i/4);x.stroke()}' +
+'x.font="20px sans-serif";x.fillStyle="#8b949e";x.fillText(mx+"ms",6,24);x.fillText("0",6,c.height-8);' +
+'[["ws","#3fb950"],["http","#58a6ff"]].forEach(function(se){x.strokeStyle=se[1];x.lineWidth=2;x.beginPath();var f=0;S.forEach(function(s){if(s.ev!==se[0])return;var px=(Date.parse(s.ts.replace(" ","T")+"Z")-t0)/Math.max(1,t1-t0)*c.width,py=c.height-(s.ms/mx)*(c.height-40)-20;if(!f){x.moveTo(px,py);f=1}else x.lineTo(px,py)});x.stroke()})}' +
+'function loadLogs(){var p=document.getElementById("errOnly").checked?"errors":"logs?n="+document.getElementById("n").value+"&grep="+encodeURIComponent(document.getElementById("grep").value);' +
+'return g(p).then(function(j){var L=j.lines||[];document.getElementById("logs").textContent=L.length?L.join("\\n"):"（空）";if(j.total!=null)document.getElementById("logs").title="拉取 "+L.length+" / 窗口 "+j.total}).catch(function(e){err("logs",e)})}' +
+'function loadErr(){return g("errors").then(function(j){document.getElementById("errs").textContent=(j.lines||[]).length?j.lines.join("\\n"):"（无）";document.getElementById("errn").textContent=(j.lines||[]).length+" 条"}).catch(function(e){err("errors",e)})}' +
+'function err(w,e){document.getElementById("st").textContent=w+"失败: "+e.message;document.getElementById("st").className="lg bad"}' +
+'function loadAll(){loadSum().catch(function(){});loadLat().catch(function(){});loadLogs().catch(function(){})}' +
+'if(K)loadAll();else document.getElementById("st").textContent="输入管理密钥后连接";' +
+'setInterval(function(){if(K&&document.getElementById("auto").checked)loadAll()},15000);' +
+'<\/script></body></html>';
+function adminAuth(req, u) {
+  if (!ADMIN_KEY) return false;
+  const k = u.searchParams.get('key') || String(req.headers['x-admin-key'] || '');
+  return !!k && safeEq(k, ADMIN_KEY);
+}
+function adminJson(res, code, o) { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); }
+function jctl(n, since) {
+  const args = ['-n', String(Math.min(500, Math.max(10, n | 0) || 200)), '--no-pager', '-u', 'videocall'];
+  if (since) args.push('--since', String(since));
+  return new Promise((resolve) => {
+    const done = (err, out) => resolve(err ? '' : String(out).slice(-400000));
+    execFile('sudo', ['-n', 'journalctl'].concat(args), { timeout: 4000 }, (e, o) => e ? execFile('journalctl', args, { timeout: 4000 }, done) : done(e, o));
+  });
+}
+async function handleAdminApi(req, res) {
+  const u = new URL(req.url, 'http://x');
+  const ip = clientIp(req);
+  if (rlHit('admin:' + ip, 120, 60000)) return adminJson(res, 429, { error: 'wait' });
+  if (!adminAuth(req, u)) return adminJson(res, 404, { error: 'not found' }); // 不暴露端点存在性
+  const sub = u.pathname.split('/')[3];
+  try {
+    if (sub === 'summary') {
+      let online = 0, real = 0;
+      for (const peers of rooms.values()) for (const m of peers.values()) { online++; if (isReal(m)) real++; }
+      let idxM = 0; try { idxM = Math.round(fs.statSync(path.join(ROOT, 'index.html')).mtimeMs); } catch {}
+      return adminJson(res, 200, {
+        server: SERVER_ID, uptime: Math.round(process.uptime()), mem: Math.round(process.memoryUsage().rss / 1048576),
+        rooms: rooms.size, online, bridgeUp: !!bridge, bans: ipBan.size, badpassIps: badpassCnt.size,
+        capPassIps: capPassCnt.size, engine: 'volc', idxM,
+      });
+    }
+    if (sub === 'latency') {
+      const day = /^\d{4}-\d{2}-\d{2}$/.test(u.searchParams.get('date') || '') ? u.searchParams.get('date') : new Date().toISOString().slice(0, 10);
+      let raw = ''; try { raw = fs.readFileSync(LAT_FILE, 'utf8'); } catch {}
+      const lines = raw.split('\n').filter(Boolean).slice(-8000);
+      const agg = new Map(); const samples = [];
+      for (const ln of lines) {
+        let o; try { o = JSON.parse(ln); } catch { continue; }
+        if (!String(o.ts || '').startsWith(day)) continue;
+        const key = (o.name || '?') + '|' + (o.room || '-') + '|' + (o.ip || '?');
+        let a = agg.get(key); if (!a) { a = { name: o.name || '?', room: o.room || '-', ip: o.ip || '?', ws: { n: 0, sum: 0, max: 0 }, http: { n: 0, sum: 0, max: 0 }, last: '' }; agg.set(key, a); }
+        const b = a[o.ev] || a.http; if (o.ev !== 'ws' && o.ev !== 'http') continue;
+        b.n++; b.sum += o.ms | 0; b.max = Math.max(b.max, o.ms | 0); a.last = o.ts;
+        samples.push({ ts: o.ts, ev: o.ev, name: o.name || '?', ms: o.ms | 0 });
+      }
+      return adminJson(res, 200, { day, users: [...agg.values()], samples: samples.slice(-600) });
+    }
+    if (sub === 'logs') {
+      const grep = String(u.searchParams.get('grep') || '').slice(0, 60).toLowerCase();
+      const since = /^\S{1,40}$/.test(u.searchParams.get('since') || '') ? u.searchParams.get('since') : '';
+      const n = Math.min(500, Math.max(10, u.searchParams.get('n') | 0) || 200);
+      const txt = await jctl(n, since);
+      const lines = txt.split('\n').filter(Boolean);
+      const shown = (grep ? lines.filter((l) => l.toLowerCase().includes(grep)) : lines).slice(-n);
+      return adminJson(res, 200, { lines: shown, total: lines.length });
+    }
+    if (sub === 'errors') {
+      const txt = await jctl(500, '');
+      const lines = txt.split('\n').filter((l) => l.includes('[client:')).slice(-80).reverse();
+      return adminJson(res, 200, { lines });
+    }
+  } catch (e) { return adminJson(res, 500, { error: e.message }); }
+  adminJson(res, 404, { error: 'not found' });
+}
+
 // ---------- 静态文件 ----------
 const server = http.createServer((req, res) => {
   // 英文站 /vn/en/* 经 nginx 剥掉 /vn 后到 node 是 /en/*：API 也要剥 /en 前缀，
@@ -1260,6 +1380,8 @@ const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] === '/api/volc/token') { handleVolcToken(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/invite') { handleInvite(req, res, new URL(req.url, 'http://x')); return; }
   if (req.url.split('?')[0] === '/api/captcha') { if (req.method === 'POST') capSolve(req, res); else capIssue(req, res); return; } // 滑块验证码：GET 出题 / POST 验码
+  if (req.url.split('?')[0] === '/admin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(ADMIN_HTML); }
+  if (req.url.split('?')[0].startsWith('/api/admin/')) { handleAdminApi(req, res); return; }
   if (req.url.split('?')[0] === '/api/version') { // 前端轮询：index.html 的 mtime，部署后旧页面自动刷新
     let v = 0; try { v = fs.statSync(path.join(ROOT, 'index.html')).mtimeMs; } catch {}
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
