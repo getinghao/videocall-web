@@ -1388,9 +1388,11 @@ function flushPcm() {
   if (rms < 700) {
     subSilentMs += dt;
     subPreroll.push(...pcm); if (subPreroll.length > 4800) subPreroll = subPreroll.slice(-4800);
-    if (subSilentMs > 1500) {
+    if (subSilentMs > (myLang() === 'zh' ? 1500 : 2500)) {
       // 主动定句（2026-12-06）：不再等引擎 eos 自然收尾——晚间讯飞集群负载高时定句要 5~8s，还会 10019 掐死会话；
-      // 静音 1.5s 直接发 end 关会话立即出定句，下次开口自动重建（300ms 预卷防丢首字）
+      // 静音 1.5s 直接发 end 关会话立即出定句，下次开口自动重建（300ms 预卷防丢首字）。
+      // 12-15 小语种放宽到 2.5s：1.5s 抢在 vad_eos=2000 前掐会话把长句切半（日志实锤"...itu sangat"截断），
+      // 碎片句上下文少 → 识别率掉；中文 V2.0（eos600）不受影响保持 1.5s
       if (subSpoke) { subSpoke = false; sendSignal({ type: 'asr', end: true }); }
       return;
     }
