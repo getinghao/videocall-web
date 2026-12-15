@@ -1085,6 +1085,11 @@ function handleAsr(room, member, msg) {
     // 识别结果混入中文音译字（引擎把印尼语读音用汉字记音）→ 指示 LLM 先还原再意译，且锁死输出语言
     const garbleHint = (src, text) => (src === 'id' && hasCJK(text))
       ? '【注意：下面这段"中文"其实是语音识别把印尼语读音错记成的汉字谐音，不是真正的中文！请先按读音还原出印尼语原句，再把它翻译成中文。最终输出必须是中文，严禁出现拉丁字母或印尼语单词。】' : '';
+    // ASR 纠错提示（12-15 业主反馈印尼语转写不准，日志实锤=同音错词/吞空格/英语爪哇语借词）：
+    // 让 LLM 按口语上下文先还原最可能的原句再意译——讯飞短语音对连读口语的错词在翻译层修复
+    const asrFixHint = (src) => (src === 'id' || src === 'vi' || src === 'en')
+      ? '【输入是语音识别原始输出，可能有同音错词、吞空格、英语/方言借词误写（如 ngomong 被写成 moncung、besok-besok 被写成 besokbesok）。请先按口语上下文还原成最可能的原句，再意译。确实无法理解的就按字面直译，严禁编造语义。】' : '';
+    const buildHint = (src, text) => garbleHint(src, text) || asrFixHint(src);
     const doTranslate = (text, src, dst, hint) => {
       const p = translate(text, MT[src].code, MT[dst].code, MT[dst].name, hint);
       if (!hint || dst !== 'zh') return p;
@@ -1116,8 +1121,8 @@ function handleAsr(room, member, msg) {
           for (const [id, m] of peers) memberSend(m, msg);
         };
         if (src === dst) return sendSub(text); // 同语言（如英文站中文用户蹦英文词）直接透传原文
-        // 防御：若识别结果混入中文音译字（引擎降级产物），指示 LLM 先还原印尼语再意译
-        const hint = garbleHint(src, text);
+        // 防御：若识别结果混入中文音译字（引擎降级产物），指示 LLM 先还原印尼语再意译；拉丁语种走 ASR 纠错提示
+        const hint = buildHint(src, text);
         const fresh = () => doTranslate(text, src, dst, hint);
         (usedSpec ? spec.p.then((tr) => tr || fresh()) : fresh()).then((tr) => {
           console.log(`[sub-timing] ${room} asrWait=${asrWait}ms mt=${Date.now() - tSent}ms spec=${usedSpec ? 1 : 0}`);
@@ -1153,7 +1158,7 @@ function handleAsr(room, member, msg) {
         if (member.specTimer) clearTimeout(member.specTimer);
         member.specTimer = setTimeout(() => {
           member.specTimer = null;
-          const hint = garbleHint(src, text);
+          const hint = buildHint(src, text);
           const specText = text;
           // 译文草稿提前上屏：投机翻译一完成（定句还没到、草稿未变）就先推灰字**译文**，
           // 用户不用等"识别收尾→定句→翻译"整条串行，体感快 ~1s；定句后正式译文覆盖洗白
